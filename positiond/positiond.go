@@ -6,13 +6,13 @@ package positiond
 import (
 	"errors"
 	"fmt"
-	"io/fs"
-	"os"
+	"path/filepath"
 	"time"
 
 	"integration/internal/daemonbuild"
 	"integration/result"
 	"integration/rsyscall"
+	"integration/rsyscall/inotify"
 	"integration/trio"
 )
 
@@ -64,18 +64,30 @@ func New(
 	return &Positiond{SocketPath: socketPath}, nil
 }
 
-// waitFor polls until path exists or the timeout passes.
+// waitFor waits for path to appear with inotify: the watch on the containing
+// directory delivers an event the moment the file is created or moved in, so
+// startup latency tracks positiond itself.
 func waitFor(path rsyscall.Path, timeout time.Duration) error {
-	deadline := time.Now().Add(timeout)
+	dir := filepath.Dir(string(path))
+	w, err := inotify.Watch(dir, inotify.IN_CREATE|inotify.IN_MOVED_TO)
+	if err != nil {
+		return fmt.Errorf("watching %s: %w", dir, err)
+	}
+	defer w.Close()
+	name := filepath.Base(string(path))
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
 	for {
-		if _, err := os.Stat(string(path)); err == nil {
-			return nil
-		} else if !errors.Is(err, fs.ErrNotExist) {
-			return err
-		}
-		if time.Now().After(deadline) {
+		select {
+		case ev, ok := <-w.Events():
+			if !ok {
+				return errors.New("watch stopped")
+			}
+			if ev.Name == name {
+				return nil
+			}
+		case <-timer.C:
 			return fmt.Errorf("timed out waiting for %s", path)
 		}
-		time.Sleep(10 * time.Millisecond)
 	}
 }

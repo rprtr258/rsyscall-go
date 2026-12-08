@@ -1,0 +1,105 @@
+package rsyscall
+
+import (
+	"encoding/binary"
+	"errors"
+	"syscall"
+	"unsafe"
+)
+
+// The client side of the memory ops: the thread's arena is a set of mapped
+// chunks addressed by their base, and these helpers move bytes between this
+// process and those addresses. Memory payloads larger than the wire limit
+// are chunked across multiple mem-read/mem-write calls. Arena memory is
+// never freed here; the Pointer model in pointer.go owns the allocator and
+// its lifetime.
+
+// memArena maps a fresh arena chunk in the thread's context and returns its
+// base address.
+func (t *Thread) memArena() (uintptr, error) {
+	if t.IsLocal() {
+		data, err := syscall.Mmap(-1, 0, arenaChunkSize, syscall.PROT_READ|syscall.PROT_WRITE, syscall.MAP_PRIVATE|syscall.MAP_ANONYMOUS)
+		if err != nil {
+			return 0, err
+		}
+		base := uintptr(unsafe.Pointer(&data[0]))
+		t.arenaMu.Lock()
+		t.arena = append(t.arena, memChunk{base: base, data: data})
+		t.arenaMu.Unlock()
+		return base, nil
+	}
+	body, _, err := t.call(opMemArena, nil, nil)
+	if err != nil {
+		return 0, err
+	}
+	if len(body) < 8 {
+		return 0, errors.New("rsyscall: mem-arena returned malformed reply")
+	}
+	return uintptr(binary.LittleEndian.Uint64(body)), nil
+}
+
+// memWrite writes data at addr in the thread's memory.
+func (t *Thread) memWrite(addr uintptr, data []byte) error {
+	if t.IsLocal() {
+		t.arenaMu.Lock()
+		defer t.arenaMu.Unlock()
+		mem, ok := findMemChunk(t.arena, addr, len(data))
+		if !ok {
+			return syscall.EFAULT
+		}
+		copy(mem, data)
+		return nil
+	}
+	// The addr field leaves room for the data inside the u16 payload limit.
+	const chunk = MaxPayload - 8
+	for len(data) > 0 {
+		n := chunk
+		if n > len(data) {
+			n = len(data)
+		}
+		payload := binary.LittleEndian.AppendUint64(nil, uint64(addr))
+		payload = append(payload, data[:n]...)
+		if _, _, err := t.call(opMemWrite, payload, nil); err != nil {
+			return err
+		}
+		addr += uintptr(n)
+		data = data[n:]
+	}
+	return nil
+}
+
+// memRead reads n bytes at addr in the thread's memory.
+func (t *Thread) memRead(addr uintptr, n int) ([]byte, error) {
+	if t.IsLocal() {
+		t.arenaMu.Lock()
+		defer t.arenaMu.Unlock()
+		mem, ok := findMemChunk(t.arena, addr, n)
+		if !ok {
+			return nil, syscall.EFAULT
+		}
+		out := make([]byte, n)
+		copy(out, mem)
+		return out, nil
+	}
+	out := make([]byte, 0, n)
+	// Reply bodies are bounded by the u16 reply length field.
+	for remaining := n; remaining > 0; {
+		chunk := MaxBody
+		if chunk > remaining {
+			chunk = remaining
+		}
+		payload := binary.LittleEndian.AppendUint64(nil, uint64(addr))
+		payload = binary.LittleEndian.AppendUint32(payload, uint32(chunk))
+		body, _, err := t.call(opMemRead, payload, nil)
+		if err != nil {
+			return nil, err
+		}
+		if len(body) != chunk {
+			return nil, errors.New("rsyscall: mem-read returned the wrong number of bytes")
+		}
+		out = append(out, body...)
+		addr += uintptr(chunk)
+		remaining -= chunk
+	}
+	return out, nil
+}

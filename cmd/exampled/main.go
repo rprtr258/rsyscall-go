@@ -4,9 +4,11 @@
 package main
 
 import (
+	"bytes"
 	"flag"
 	"fmt"
 	"os"
+	"strconv"
 	"time"
 )
 
@@ -31,7 +33,16 @@ func run() error {
 		return time.Second
 	}()
 
-	for i := range 10 {
+	// iterations come from the config file written into the working
+	// directory before startup; the default applies without one
+	iterations := 10
+	if data, err := os.ReadFile("config"); err == nil {
+		if n, err := strconv.Atoi(string(bytes.TrimSpace(data))); err == nil && n > 0 {
+			iterations = n
+		}
+	}
+
+	for i := range iterations {
 		data := fmt.Sprintf("did stuff %d\n", i)
 		if err := os.WriteFile("stuff", []byte(data), 0o644); err != nil {
 			return err
