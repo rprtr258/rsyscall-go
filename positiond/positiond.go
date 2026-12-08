@@ -8,11 +8,9 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
-	"os/exec"
-	"path/filepath"
-	"runtime"
 	"time"
 
+	"integration/internal/daemonbuild"
 	"integration/result"
 	"integration/rsyscall"
 	"integration/trio"
@@ -40,7 +38,7 @@ func New(
 	if err := childThread.Call0((*rsyscall.Thread).Mkdir, workdir); err != nil {
 		return nil, fmt.Errorf("creating %s: %w", workdir, err)
 	}
-	bin, err := build(workdir).Unpack()
+	bin, err := daemonbuild.Build(workdir, "positiond")
 	if err != nil {
 		return nil, err
 	}
@@ -80,21 +78,4 @@ func waitFor(path rsyscall.Path, timeout time.Duration) error {
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-}
-
-// build builds the positiond daemon from this module into workdir.
-func build(workdir rsyscall.Path) result.Result[rsyscall.Path] {
-	_, thisFile, _, ok := runtime.Caller(0)
-	if !ok {
-		return result.Err[rsyscall.Path](errors.New("cannot locate this module to build positiond"))
-	}
-	root := filepath.Dir(filepath.Dir(thisFile))
-	bin := workdir.Join("positiond")
-	cmd := exec.Command("go", "build", "-o", string(bin), filepath.Join(root, "cmd", "positiond"))
-	cmd.Stdout = os.Stdout
-	cmd.Stderr = os.Stderr
-	if err := cmd.Run(); err != nil {
-		return result.Err[rsyscall.Path](fmt.Errorf("building positiond: %w", err))
-	}
-	return result.Ok(bin)
 }

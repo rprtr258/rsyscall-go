@@ -5,21 +5,19 @@ package orderd
 
 import (
 	"database/sql"
-	"errors"
 	"fmt"
 	"net"
-	"os"
-	"os/exec"
 	"path/filepath"
-	"runtime"
 	"strconv"
+	"time"
 
+	_ "modernc.org/sqlite"
+
+	"integration/internal/daemonbuild"
 	"integration/positiond"
 	"integration/result"
 	"integration/rsyscall"
 	"integration/trio"
-
-	_ "modernc.org/sqlite"
 )
 
 const schema = `CREATE TABLE IF NOT EXISTS orders (
@@ -33,6 +31,7 @@ const schema = `CREATE TABLE IF NOT EXISTS orders (
 // Database is a handle on an orderd database.
 type Database struct {
 	path rsyscall.Path
+	db   *sql.DB
 }
 
 // NewDatabase makes a fresh orderd database at fname, initialized with the
@@ -42,25 +41,24 @@ func NewDatabase(fname rsyscall.Path) (*Database, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer db.Close()
 	if _, err := db.Exec(schema); err != nil {
 		return nil, fmt.Errorf("initializing schema in %s: %w", fname, err)
 	}
-	return &Database{path: fname}, nil
+	return &Database{path: fname, db: db}, nil
 }
 
-// Recover recovers the orderd database stored at fname by a previous run.
-func Recover(fname rsyscall.Path) (*Database, error) {
-	db, err := sql.Open("sqlite", string(fname))
-	if err != nil {
-		return nil, err
+func (db Database) Close() error {
+	return db.db.Close()
+}
+
+func (db Database) Insert(side, symbol string, qty int64) error {
+	if _, err := db.db.Exec(
+		"INSERT INTO orders (created, side, symbol, qty) VALUES (?, ?, ?, ?)",
+		time.Now().UTC().Format(time.RFC3339), side, symbol, qty,
+	); err != nil {
+		return fmt.Errorf("recording order: %w", err)
 	}
-	defer db.Close()
-	var count int
-	if err := db.QueryRow("SELECT count(*) FROM orders").Scan(&count); err != nil {
-		return nil, fmt.Errorf("recovering database at %s: %w", fname, err)
-	}
-	return &Database{path: fname}, nil
+	return nil
 }
 
 // Orderd is a handle on a running orderd daemon.
@@ -83,7 +81,7 @@ func New(
 	if err != nil {
 		return nil, fmt.Errorf("getting listening socket address: %w", err)
 	}
-	bin, err := build(rsyscall.Path(filepath.Dir(string(database.path)))).Unpack()
+	bin, err := daemonbuild.Build(rsyscall.Path(filepath.Dir(string(database.path))), "orderd")
 	if err != nil {
 		return nil, err
 	}
@@ -108,21 +106,4 @@ func New(
 	return &Orderd{
 		Addr: net.JoinHostPort(sockname.IP, strconv.Itoa(int(sockname.Port))),
 	}, nil
-}
-
-// build builds the orderd daemon from this module into workdir.
-func build(workdir rsyscall.Path) result.Result[rsyscall.Path] {
-	_, thisFile, _, ok := runtime.Caller(0)
-	if !ok {
-		return result.Err[rsyscall.Path](errors.New("cannot locate this module to build orderd"))
-	}
-	root := filepath.Dir(filepath.Dir(thisFile))
-	bin := workdir.Join("orderd")
-	cmd := exec.Command("go", "build", "-o", string(bin), filepath.Join(root, "cmd", "orderd"))
-	cmd.Stdout = os.Stdout
-	cmd.Stderr = os.Stderr
-	if err := cmd.Run(); err != nil {
-		return result.Err[rsyscall.Path](fmt.Errorf("building orderd: %w", err))
-	}
-	return result.Ok(bin)
 }

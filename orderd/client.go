@@ -26,13 +26,9 @@ type OrderClient struct {
 	reader *bufio.Reader
 }
 
-// NewClient connects to ord and starts a task in the nursery that
-// submits each order and reads one reply line per order. thread is part of
-// the common component signature; a client runs in this program and uses no
-// thread of its own. It returns once the connection is established, so the
-// returned handle can be used immediately; the replies arrive on Replies in
-// order. If an exchange fails, the task's error fails the nursery's Wait
-// and Replies is closed with the replies received so far.
+// NewClient connects to the running orderd at ord's address. A client
+// runs in this program and uses no thread of its own. Call submits one
+// request and reads one reply line.
 func NewClient(ord *Orderd) (*OrderClient, error) {
 	conn, err := net.Dial("tcp", ord.Addr)
 	if err != nil {

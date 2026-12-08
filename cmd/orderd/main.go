@@ -5,7 +5,6 @@ package main
 
 import (
 	"bufio"
-	"database/sql"
 	"errors"
 	"flag"
 	"fmt"
@@ -15,10 +14,11 @@ import (
 	"strings"
 	"time"
 
+	_ "modernc.org/sqlite"
+
+	"integration/orderd"
 	"integration/positiond"
 	"integration/rsyscall"
-
-	_ "modernc.org/sqlite"
 )
 
 var (
@@ -31,24 +31,13 @@ var (
 // orderd component library.
 const listenFD = 3
 
-const schema = `CREATE TABLE IF NOT EXISTS orders (
-	id INTEGER PRIMARY KEY,
-	created TEXT NOT NULL,
-	side TEXT NOT NULL CHECK (side IN ('BUY', 'SELL')),
-	symbol TEXT NOT NULL,
-	qty INTEGER NOT NULL CHECK (qty > 0)
-)`
-
 func run() error {
 	flag.Parse()
-	db, err := sql.Open("sqlite", *databasePath)
+	db, err := orderd.NewDatabase(rsyscall.Path(*databasePath))
 	if err != nil {
 		return err
 	}
 	defer db.Close()
-	if _, err := db.Exec(schema); err != nil {
-		return fmt.Errorf("initializing %s: %w", *databasePath, err)
-	}
 
 	ln, err := net.FileListener(os.NewFile(listenFD, "listening socket"))
 	if err != nil {
@@ -85,7 +74,12 @@ func run() error {
 
 // handleOrders processes orders from conn until it closes or the deadline
 // passes, validating each one and updating positiond with accepted ones.
-func handleOrders(conn net.Conn, posCl *positiond.Client, db *sql.DB, deadline time.Time) error {
+func handleOrders(
+	conn net.Conn,
+	posCl *positiond.Client,
+	db *orderd.Database,
+	deadline time.Time,
+) error {
 	defer conn.Close()
 	if err := conn.SetDeadline(deadline); err != nil {
 		return err
@@ -108,11 +102,8 @@ func handleOrders(conn net.Conn, posCl *positiond.Client, db *sql.DB, deadline t
 				continue
 			}
 		}
-		if _, err := db.Exec(
-			"INSERT INTO orders (created, side, symbol, qty) VALUES (?, ?, ?, ?)",
-			time.Now().UTC().Format(time.RFC3339), side, symbol, qty,
-		); err != nil {
-			return fmt.Errorf("recording order: %w", err)
+		if err := db.Insert(side, symbol, qty); err != nil {
+			return err
 		}
 		delta := qty
 		if side == "SELL" {

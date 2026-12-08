@@ -16,13 +16,9 @@ type Client struct {
 	reader *bufio.Reader
 }
 
-// NewClient connects to pos and starts a task in the nursery that
-// sends each request and reads one reply line per request. thread is part
-// of the common component signature; a client runs in this program and uses
-// no thread of its own. It returns once the connection is established, so
-// the returned handle can be used immediately; the replies arrive on
-// Replies in order. If an exchange fails, the task's error fails the
-// nursery's Wait and Replies is closed with the replies received so far.
+// NewClient connects to the running positiond listening on addr. A
+// client runs in this program and uses no thread of its own. Call submits
+// one request and reads one reply line.
 func NewClient(addr rsyscall.Path) (*Client, error) {
 	conn, err := net.Dial("unix", string(addr))
 	if err != nil {
