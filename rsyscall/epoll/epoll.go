@@ -124,9 +124,6 @@ type Epoller struct {
 type AsyncFD struct {
 	efd *EFD
 
-	// events delivers raw event masks, the compatibility channel for
-	// callers that observe readiness directly.
-	events   chan uint32
 	unmapped bool
 }
 
@@ -142,6 +139,26 @@ type EFD struct {
 	status  *FDStatus
 	events  uint32 // registered mask, EPOLLET included
 	removed bool
+	pending []uint32 // recent raw real deliveries, replayed to late Waits
+
+	waiters []*afdWaiter // one-shot Wait registrations, retired after delivery
+}
+
+// afdWaiter is one AsyncFD.Wait registration: the wanted mask (zero
+// matches anything) and the buffered channel the caller selects on.
+type afdWaiter struct {
+	mask uint32
+	ch   chan uint32
+}
+
+// pendingCap bounds the per-registration raw-event log; it matches the
+// old shared events channel's buffer.
+const pendingCap = 8
+
+// matchesWaiter reports whether a raw event mask satisfies a waiter's
+// wanted mask: any of the wanted bits, or anything for a zero mask.
+func matchesWaiter(ev, mask uint32) bool {
+	return ev&mask != 0 || (mask == 0 && ev != 0)
 }
 
 // FDStatus tracks readiness per event bit as posedge/negedge counts: each
@@ -204,6 +221,12 @@ func (s *FDStatus) negedge(ev uint32) {
 func (s *FDStatus) consumeAny(flags uint32) uint32 {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.consumeAnyLocked(flags)
+}
+
+// consumeAnyLocked is consumeAny without taking the mutex; callers
+// holding s.mu use it to consume and capture atomically.
+func (s *FDStatus) consumeAnyLocked(flags uint32) uint32 {
 	for bit := uint32(1); bit != 0; bit <<= 1 {
 		if flags&bit != 0 && s.counts[bit] > 0 {
 			s.counts[bit]--
@@ -211,6 +234,20 @@ func (s *FDStatus) consumeAny(flags uint32) uint32 {
 		}
 	}
 	return 0
+}
+
+// waitStep consumes one posedge of any bit in flags; when none are ready
+// it returns 0 plus the wake channel to park on. Consuming and capturing
+// happen under one mutex hold, so a posedge either lands in the counts
+// before the consume or closes the returned channel — a waiter can never
+// miss one by parking after it fired.
+func (s *FDStatus) waitStep(flags uint32) (uint32, <-chan struct{}) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if ev := s.consumeAnyLocked(flags); ev != 0 {
+		return ev, nil
+	}
+	return 0, s.wake
 }
 
 // current returns the ready bits among flags without consuming them.
@@ -356,14 +393,31 @@ func (e *Epoller) fdOwnershipErr(fd *rsyscall.FileDescriptor) error {
 // Registration is edge-triggered; the handle starts with optimistic posedges
 // for IN and OUT, so the first read or write never waits.
 func (e *Epoller) Add(fd *rsyscall.FileDescriptor, mask uint32) (*AsyncFD, error) {
-	efd, err := e.Register(fd, mask)
-	if err != nil {
+	e.mu.Lock()
+	e.next++
+	id := e.next
+	e.mu.Unlock()
+	efd := &EFD{
+		e:      e,
+		fd:     fd,
+		id:     id,
+		status: newFDStatus(EventIn, EventOut),
+		events: mask | EventET,
+	}
+	a := &AsyncFD{efd: efd}
+	// Register the handle before EPOLL_CTL_ADD: the fd may already be
+	// ready (data queued before registration), and edge-triggered epoll
+	// reports that initial readiness exactly once — a dispatch landing
+	// before the handle exists would drop it forever.
+	e.mu.Lock()
+	e.afds[id] = a
+	e.mu.Unlock()
+	if err := e.ctlRemote(syscall.EPOLL_CTL_ADD, fd, efd.events, id); err != nil {
+		e.mu.Lock()
+		delete(e.afds, id)
+		e.mu.Unlock()
 		return nil, err
 	}
-	a := &AsyncFD{efd: efd, events: make(chan uint32, 8)}
-	e.mu.Lock()
-	e.afds[efd.id] = a
-	e.mu.Unlock()
 	return a, nil
 }
 
@@ -454,17 +508,22 @@ func (efd *EFD) Delete() error {
 // returns the bit consumed.
 func (efd *EFD) waitFor(flags uint32) (uint32, error) {
 	for {
+		ev, wake := efd.status.waitStep(flags)
+		if ev != 0 {
+			return ev, nil
+		}
+		// The removed check runs after capturing wake: if Delete lands
+		// later, its woke() closes exactly the captured channel, waking
+		// this waiter into the check below; if it landed earlier, the
+		// check fires without parking.
 		efd.mu.Lock()
 		removed := efd.removed
 		efd.mu.Unlock()
 		if removed {
 			return 0, ErrRemovedFromEpoll
 		}
-		if ev := efd.status.consumeAny(flags); ev != 0 {
-			return ev, nil
-		}
 		select {
-		case <-efd.status.wakeCh():
+		case <-wake:
 		case <-efd.e.stopped:
 			return 0, ErrStopped
 		}
@@ -495,26 +554,32 @@ func (a *AsyncFD) Close() error {
 // ID returns the registration id, also delivered in raw event records.
 func (a *AsyncFD) ID() uint64 { return a.efd.id }
 
-// Wait returns a channel delivering the next readiness mask that matches
-// wanted, however many events arrive meanwhile. A zero mask matches
-// anything. After Stop, the channel closes.
+// Wait returns a channel delivering the next real readiness mask that
+// matches wanted, however many events arrive meanwhile. A zero mask
+// matches anything. Each raw event is fanned out to every registered
+// waiter, and an event delivered before a Wait registered is replayed
+// from the pending log — so an abandoned Wait never steals an event from
+// an active one, and a late Wait still sees what already arrived. Events
+// dispatched before any real readiness (the optimistic IN+OUT start) are
+// never logged, so a fresh registration sees nothing until the epoller
+// actually reports. After Stop, the channel closes.
 func (a *AsyncFD) Wait(mask uint32) <-chan uint32 {
 	out := make(chan uint32, 1)
-	go func() {
-		defer close(out)
-		for {
-			select {
-			case got := <-a.events:
-				// rsyscall wait_for semantics: any of the wanted bits, not all.
-				if got&mask != 0 || (mask == 0 && got != 0) {
-					out <- got
-					return
-				}
-			case <-a.efd.e.stopped:
-				return
-			}
+	a.efd.mu.Lock()
+	defer a.efd.mu.Unlock()
+	select {
+	case <-a.efd.e.stopped:
+		close(out)
+		return out
+	default:
+	}
+	for _, ev := range a.efd.pending {
+		if matchesWaiter(ev, mask) {
+			out <- ev
+			return out
 		}
-	}()
+	}
+	a.efd.waiters = append(a.efd.waiters, &afdWaiter{mask: mask, ch: out})
 	return out
 }
 
@@ -737,15 +802,22 @@ func (e *Epoller) waitOnce() ([]waitEvent, error) {
 	}
 	if e.isLocal {
 		evs := make([]syscall.EpollEvent, maxWaitEvents)
-		n, err := syscall.EpollWait(e.epfd, evs, int(timeout))
-		if err != nil {
-			return nil, err
+		for {
+			n, err := syscall.EpollWait(e.epfd, evs, int(timeout))
+			if errors.Is(err, syscall.EINTR) {
+				// epoll_wait cannot restart itself after a signal
+				// (SIGCHLD from spawned children, for instance); retry.
+				continue
+			}
+			if err != nil {
+				return nil, err
+			}
+			out := make([]waitEvent, n)
+			for i := 0; i < n; i++ {
+				out[i] = waitEvent{events: evs[i].Events, id: uint64(evs[i].Fd)}
+			}
+			return out, nil
 		}
-		out := make([]waitEvent, n)
-		for i := 0; i < n; i++ {
-			out[i] = waitEvent{events: evs[i].Events, id: uint64(evs[i].Fd)}
-		}
-		return out, nil
 	}
 	payload := binary.LittleEndian.AppendUint32(nil, uint32(e.epfd))
 	payload = binary.LittleEndian.AppendUint32(payload, maxWaitEvents)
@@ -784,8 +856,10 @@ func decodeWaitReply(body []byte) ([]waitEvent, error) {
 }
 
 // dispatch delivers one batch of events: posedges into the status
-// bookkeeping, raw masks onto the compatibility channels. Activity events
-// (id 0) only say new ops arrived and are dropped.
+// bookkeeping, raw masks appended to the pending log and fanned out to
+// every matching waiter (a full buffer keeps its older undelivered mask
+// and drops this one). Activity events (id 0) only say new ops arrived
+// and are dropped.
 func (e *Epoller) dispatch(got []waitEvent) {
 	for _, ev := range got {
 		if ev.id == idActivity {
@@ -798,10 +872,32 @@ func (e *Epoller) dispatch(got []waitEvent) {
 			continue
 		}
 		a.efd.status.posedge(ev.events)
+		a.efd.mu.Lock()
 		select {
-		case a.events <- ev.events:
+		case <-e.stopped:
+			a.efd.mu.Unlock()
+			continue
 		default:
 		}
+		a.efd.pending = append(a.efd.pending, ev.events)
+		if len(a.efd.pending) > pendingCap {
+			a.efd.pending = a.efd.pending[len(a.efd.pending)-pendingCap:]
+		}
+		remaining := a.efd.waiters[:0]
+		for _, w := range a.efd.waiters {
+			if matchesWaiter(ev.events, w.mask) {
+				select {
+				case w.ch <- ev.events:
+					continue // delivered: one-shot waiter retires
+				default:
+					remaining = append(remaining, w)
+				}
+			} else {
+				remaining = append(remaining, w)
+			}
+		}
+		a.efd.waiters = remaining
+		a.efd.mu.Unlock()
 	}
 }
 
@@ -811,6 +907,24 @@ func (e *Epoller) dispatch(got []waitEvent) {
 func (e *Epoller) Stop() {
 	e.stopOnce.Do(func() {
 		close(e.stopped)
+		// Close every outstanding Wait channel so their callers unblock.
+		// stopped is already closed, so dispatch can no longer send, and
+		// a fresh Wait returns a closed channel instead of registering.
+		e.mu.Lock()
+		afds := make([]*AsyncFD, 0, len(e.afds))
+		for _, a := range e.afds {
+			afds = append(afds, a)
+		}
+		e.mu.Unlock()
+		for _, a := range afds {
+			a.efd.mu.Lock()
+			waiters := a.efd.waiters
+			a.efd.waiters = nil
+			a.efd.mu.Unlock()
+			for _, w := range waiters {
+				close(w.ch)
+			}
+		}
 		if e.isLocal {
 			syscall.Close(e.epfd)
 			return

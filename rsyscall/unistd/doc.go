@@ -10,16 +10,9 @@
 //	0x10 open        0x15 close       0x1A pipe2
 //	0x11 openat      0x16 dup2        0x1B fsync
 //	0x12 read        0x17 dup3        0x1C ftruncate
-//	0x13 write       0x18 readv
-//	0x14 lseek       0x19 writev
-//
-//	getrandom, getdents64, and faccessat are assigned 0x1D-0x1F,
-//	but the core's placeholder registrations
-//	(mkdir/chdir/mkdtemp) own those numbers and duplicate registration
-//	panics; until integration migrates the placeholders out of core they
-//	are registered at the temporary numbers below.
-//
-//	0x88 getrandom   0x89 getdents64   0x8A faccessat
+//	0x13 write       0x18 readv       0x1D getrandom
+//	0x14 lseek       0x19 writev      0x1E getdents64
+//	                                  0x1F faccessat
 //
 // Wire payloads (u32/i32/u16 little-endian; strings NUL-terminated):
 //

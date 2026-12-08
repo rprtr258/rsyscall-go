@@ -42,7 +42,7 @@ var errThreadDead = errors.New("thread is no longer usable: it exec'd a program"
 // threadConn is the client side of one connection to a syscall server. The
 // main connection is strictly request/reply, serialized by mu: one request
 // is sent and its reply fully read before the next request may start. The
-// monitor connection (added at Clone) carries only opWaitpid polling for
+// monitor connection (added at Clone) carries only OpWaitpid polling for
 // the thread's children, serialized independently by monitorMu.
 type threadConn struct {
 	mu   sync.Mutex
@@ -104,7 +104,7 @@ var LocalThread = func() *Thread {
 // Clone starts a new thread as a child process of this one. From the local
 // thread the new server is a direct child of this process (os/exec
 // re-exec); from a remote thread the new server is forked+exec'd in that
-// thread's context (opSpawn), making it a child of the forker's server,
+// thread's context (OpSpawn), making it a child of the forker's server,
 // which is what its process gets waited through. The child inherits the
 // working directory but not the fd table: fds created in a cloned thread
 // are transported to this process when created. Every cloned thread gets a
@@ -156,7 +156,7 @@ func (t *Thread) Clone() (*Thread, error) {
 			return nil, fmt.Errorf("starting syscall server: %w", err)
 		}
 	} else {
-		body, _, err := t.call(opSpawn, []byte(exe), []int{socks[1]})
+		body, _, err := t.call(OpSpawn, []byte(exe), []int{socks[1]})
 		if err != nil {
 			parent.Close()
 			child.Close()
@@ -309,7 +309,7 @@ func (t *Thread) ping() error {
 	if t.IsLocal() {
 		return nil
 	}
-	_, _, err := t.call(opPing, nil, nil)
+	_, _, err := t.call(OpPing, nil, nil)
 	return err
 }
 
@@ -318,7 +318,7 @@ func (t *Thread) Mkdir(p Path) error {
 	if t.IsLocal() {
 		return syscall.Mkdir(string(p), 0o777)
 	}
-	_, _, err := t.call(opMkdir, []byte(p), nil)
+	_, _, err := t.call(OpMkdir, []byte(p), nil)
 	return err
 }
 
@@ -333,7 +333,7 @@ func (t *Thread) Chdir(p Path) error {
 	}
 	// The server resolves the path against its own cwd, which this
 	// thread's cwd tracks.
-	if _, _, err := t.call(opChdir, []byte(p), nil); err != nil {
+	if _, _, err := t.call(OpChdir, []byte(p), nil); err != nil {
 		return err
 	}
 	t.cwd = t.resolve(p)
@@ -349,7 +349,7 @@ func (t *Thread) Mkdtemp() (Path, error) {
 		}
 		return Path(path), nil
 	}
-	body, _, err := t.call(opMkdtemp, nil, nil)
+	body, _, err := t.call(OpMkdtemp, nil, nil)
 	if err != nil {
 		return "", err
 	}
@@ -405,7 +405,7 @@ func (t *Thread) Exec(cmd Command) (*ChildProcess, error) {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if err := c.sendRequest(opExec, payload, fds); err != nil {
+	if err := c.sendRequest(OpExec, payload, fds); err != nil {
 		return nil, err
 	}
 	// A successful exec closes the connection, so the reply read fails with
@@ -509,7 +509,7 @@ func (t *Thread) attachMonitor() (*os.File, error) {
 		syscall.Close(socks[1])
 		return nil, fmt.Errorf("setting up monitor socket: %w", err)
 	}
-	if _, _, err := t.call(opAttachMonitor, nil, []int{socks[0]}); err != nil {
+	if _, _, err := t.call(OpAttachMonitor, nil, []int{socks[0]}); err != nil {
 		syscall.Close(socks[0])
 		syscall.Close(socks[1])
 		return nil, err
@@ -519,7 +519,7 @@ func (t *Thread) attachMonitor() (*os.File, error) {
 }
 
 // attachMonitorConn attaches a monitor connection and stores it on the
-// thread for opWaitpid polling.
+// thread for OpWaitpid polling.
 func (t *Thread) attachMonitorConn() error {
 	mon, err := t.attachMonitor()
 	if err != nil {
@@ -575,7 +575,7 @@ func (t *Thread) Exit() error {
 	if t.IsLocal() {
 		return errors.New("rsyscall: cannot exit the local thread: it is this process")
 	}
-	_, _, err := t.call(opExit, nil, nil)
+	_, _, err := t.call(OpExit, nil, nil)
 	t.c.mu.Lock()
 	t.c.closeConns()
 	t.c.mu.Unlock()

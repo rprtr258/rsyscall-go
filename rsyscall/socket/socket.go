@@ -117,8 +117,8 @@ func fail(err error) ([]byte, []int, int32) {
 // errShortReply marks a reply body shorter than the op's format.
 var errShortReply = fmt.Errorf("socket: op returned a malformed reply")
 
-// dupToNear dups fd to a fresh near number >= min and closes the original.
-func dupToNear(fd, min int) (int, error) {
+// moveToNear dups fd to a fresh near number >= min and closes the original.
+func moveToNear(fd, min int) (int, error) {
 	near, errno := rsyscall.DupFD(fd, min)
 	if errno != 0 {
 		return -1, errno
@@ -226,7 +226,7 @@ func handleSocket(s *rsyscall.ServerConn, payload []byte, fdArgs []int) ([]byte,
 	if err != nil {
 		return fail(err)
 	}
-	near, err := dupToNear(fd, 10)
+	near, err := moveToNear(fd, 10)
 	if err != nil {
 		syscall.Close(fd)
 		return fail(err)
@@ -249,7 +249,7 @@ func handleSocketpair(s *rsyscall.ServerConn, payload []byte, fdArgs []int) ([]b
 	}
 	nears := [2]int{}
 	for i, fd := range pair {
-		near, err := dupToNear(fd, 10)
+		near, err := moveToNear(fd, 10)
 		if err != nil {
 			syscall.Close(pair[0])
 			syscall.Close(pair[1])

@@ -2,6 +2,7 @@ package epoll
 
 import (
 	"encoding/binary"
+	"errors"
 	"syscall"
 	"unsafe"
 
@@ -66,9 +67,19 @@ func handleEpollWait(s *rsyscall.ServerConn, payload []byte, fdArgs []int) ([]by
 		return nil, nil, int32(syscall.EINVAL)
 	}
 	evs := make([]syscall.EpollEvent, maxEvents)
-	n, err := syscall.EpollWait(epfd, evs, timeout)
-	if err != nil {
-		return nil, nil, rsyscall.Errnum(err)
+	var n int
+	for {
+		var err error
+		n, err = syscall.EpollWait(epfd, evs, timeout)
+		if errors.Is(err, syscall.EINTR) {
+			// epoll_wait cannot restart itself after a signal (this
+			// server forks children, so SIGCHLD is routine); retry.
+			continue
+		}
+		if err != nil {
+			return nil, nil, rsyscall.Errnum(err)
+		}
+		break
 	}
 	body := make([]byte, 4, 4+n*16)
 	binary.LittleEndian.PutUint32(body[0:4], uint32(n))

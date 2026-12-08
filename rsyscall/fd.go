@@ -151,7 +151,7 @@ func (fd *FileDescriptor) Dup() (*FileDescriptor, error) {
 		}
 		return &FileDescriptor{near: nfd, local: nfd}, nil
 	}
-	body, retFds, err := fd.task.call(opFdDup, u32le(fd.near), nil)
+	body, retFds, err := fd.task.call(OpFdDup, u32le(fd.near), nil)
 	if err != nil {
 		return nil, err
 	}
@@ -173,7 +173,7 @@ func (fd *FileDescriptor) Close() error {
 	if fd.isLocal() {
 		err = syscall.Close(fd.near)
 	} else {
-		_, _, err = fd.task.call(opFdClose, u32le(fd.near), nil)
+		_, _, err = fd.task.call(OpFdClose, u32le(fd.near), nil)
 		if fd.local >= 0 {
 			if cerr := syscall.Close(fd.local); err == nil {
 				err = cerr
@@ -190,7 +190,7 @@ func (fd *FileDescriptor) closeNearOnly() error {
 	if fd.isLocal() {
 		return syscall.Close(fd.near)
 	}
-	_, _, err := fd.task.call(opFdClose, u32le(fd.near), nil)
+	_, _, err := fd.task.call(OpFdClose, u32le(fd.near), nil)
 	return err
 }
 
@@ -271,7 +271,7 @@ func (fd *FileDescriptor) ensureLocal() error {
 // installFD transmits a parent-side fd into the task, registering it as a
 // near fd there, and returns its near number.
 func (t *Thread) installFD(parentFD int) (int, error) {
-	body, _, err := t.call(opFdInstall, nil, []int{parentFD})
+	body, _, err := t.call(OpFdInstall, nil, []int{parentFD})
 	if err != nil {
 		return -1, err
 	}

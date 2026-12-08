@@ -61,32 +61,32 @@ func opName(op byte) string {
 // lifecycle step; exec and fd-install are core-owned numbers that extend
 // the registry table.
 const (
-	opPing          byte = 0x00
-	opSpawn         byte = 0x01 // reserved, registered in the lifecycle step
-	opWaitpid       byte = 0x02 // reserved, registered in the lifecycle step
-	opExit          byte = 0x03 // reserved, registered in the lifecycle step
-	opMemArena      byte = 0x04
-	opMemRead       byte = 0x05
-	opMemWrite      byte = 0x06
-	opFdDup         byte = 0x07
-	opFdClose       byte = 0x08
-	opAttachMonitor byte = 0x09
-	opExec          byte = 0x0A // core-owned, unlisted in the registry table
-	opFdInstall     byte = 0x0B // core-owned, unlisted in the registry table
+	OpPing          byte = 0x00
+	OpSpawn         byte = 0x01 // reserved, registered in the lifecycle step
+	OpWaitpid       byte = 0x02 // reserved, registered in the lifecycle step
+	OpExit          byte = 0x03 // reserved, registered in the lifecycle step
+	OpMemArena      byte = 0x04
+	OpMemRead       byte = 0x05
+	OpMemWrite      byte = 0x06
+	OpFdDup         byte = 0x07
+	OpFdClose       byte = 0x08
+	OpAttachMonitor byte = 0x09
+	OpExec          byte = 0x0A // core-owned, unlisted in the registry table
+	OpFdInstall     byte = 0x0B // core-owned, unlisted in the registry table
 )
 
 // mkdir/chdir/mkdtemp are re-expressed here and permanently core-owned at
 // 0x0C-0x0E (core range); see the package comment.
 const (
-	opMkdir   byte = 0x0C
-	opChdir   byte = 0x0D
-	opMkdtemp byte = 0x0E
+	OpMkdir   byte = 0x0C
+	OpChdir   byte = 0x0D
+	OpMkdtemp byte = 0x0E
 )
 
 // Socket memory transport (ram package, range 0x98-0x9F): the server moves
 // bytes between a near fd and its arena, so a parent-side socketpair end
 // becomes a memory transport into the thread's address space.
 const (
-	opMemsockRead byte = 0x98 // read from fd into arena memory
-	opMemsockSend byte = 0x99 // write arena memory to fd
+	OpMemsockRead byte = 0x98 // read from fd into arena memory
+	OpMemsockSend byte = 0x99 // write arena memory to fd
 )
