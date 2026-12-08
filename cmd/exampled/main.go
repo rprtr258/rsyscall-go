@@ -10,6 +10,8 @@ import (
 	"os"
 	"strconv"
 	"time"
+
+	"integration/rsyscall"
 )
 
 var (
@@ -55,6 +57,10 @@ func run() error {
 }
 
 func main() {
+	// First call in main, per rsyscall.ServeIfServer's contract: this
+	// binary clones threads, so re-exec'd copies with RSYSCALL_SERVER=1
+	// become servers instead of re-running main.
+	rsyscall.ServeIfServer()
 	if err := run(); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)

@@ -17,6 +17,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"integration/rsyscall"
 )
 
 var serveFor = flag.Duration("serve-for", time.Minute, "how long to wait for a first client before exiting")
@@ -178,6 +180,10 @@ func isTimeout(err error) bool {
 }
 
 func main() {
+	// First call in main, per rsyscall.ServeIfServer's contract: this
+	// binary clones threads, so re-exec'd copies with RSYSCALL_SERVER=1
+	// become servers instead of re-running main.
+	rsyscall.ServeIfServer()
 	if err := run(); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)

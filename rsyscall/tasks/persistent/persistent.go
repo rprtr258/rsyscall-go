@@ -23,6 +23,13 @@ import (
 // aligned syscall arguments.
 const allocAlign = 8
 
+// u32le encodes n as a little-endian u32 payload.
+func u32le(n int) []byte {
+	var buf [4]byte
+	binary.LittleEndian.PutUint32(buf[:], uint32(n))
+	return buf[:]
+}
+
 // alignUp rounds n up to a multiple of allocAlign.
 func alignUp(n int) int { return (n + allocAlign - 1) &^ (allocAlign - 1) }
 
@@ -303,13 +310,13 @@ func (pt *PersistentThread) Malloc(n int) (*Pointer, error) {
 	if n < 0 {
 		return nil, syscall.EINVAL
 	}
-	if n > arenaChunkSize {
-		return nil, fmt.Errorf("persistent: allocation of %d bytes exceeds the %d-byte arena chunk size", n, arenaChunkSize)
+	if n > rsyscall.ArenaChunkSize {
+		return nil, fmt.Errorf("persistent: allocation of %d bytes exceeds the %d-byte arena chunk size", n, rsyscall.ArenaChunkSize)
 	}
 	pt.allocMu.Lock()
 	defer pt.allocMu.Unlock()
 	need := alignUp(n)
-	if pt.alloc.base == 0 || pt.alloc.used+need > arenaChunkSize {
+	if pt.alloc.base == 0 || pt.alloc.used+need > rsyscall.ArenaChunkSize {
 		body, _, err := pt.roundtrip(opMemArena, nil, nil)
 		if err != nil {
 			return nil, err
@@ -404,7 +411,7 @@ func (c *clientConn) roundtrip(op byte, payload []byte, fdArgs []int) ([]byte, [
 	if len(fdArgs) > rsyscall.SCMMaxFd {
 		return nil, nil, fmt.Errorf("persistent: %d fds exceed the %d-fd SCM limit", len(fdArgs), rsyscall.SCMMaxFd)
 	}
-	req := buildRequest(op, len(fdArgs), payload)
+	req := rsyscall.BuildRequest(op, len(fdArgs), payload)
 	var err error
 	if len(fdArgs) == 0 {
 		_, err = c.file.Write(req)
@@ -417,7 +424,7 @@ func (c *clientConn) roundtrip(op byte, payload []byte, fdArgs []int) ([]byte, [
 	// The returned fds ride the first bytes of the reply, so the first
 	// recvmsg captures them regardless of how the reply splits.
 	var head [6]byte
-	oob := make([]byte, cmsgSpaceMax)
+	oob := make([]byte, rsyscall.CmsgSpaceMax)
 	n, oobn, _, _, err := syscall.Recvmsg(c.fd, head[:], oob, 0)
 	if err != nil {
 		return nil, nil, err
@@ -427,7 +434,7 @@ func (c *clientConn) roundtrip(op byte, payload []byte, fdArgs []int) ([]byte, [
 		return nil, nil, err
 	}
 	for _, rcvFd := range retFds {
-		if err := setCloexec(rcvFd); err != nil {
+		if err := rsyscall.SetCloexec(rcvFd); err != nil {
 			rsyscall.CloseFds(retFds)
 			return nil, nil, err
 		}

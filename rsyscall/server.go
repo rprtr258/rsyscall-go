@@ -16,8 +16,8 @@ const serverEnvVar = "RSYSCALL_SERVER"
 // serverCommandFD is the extra file descriptor carrying the command socket.
 const serverCommandFD = 3
 
-// arenaChunkSize is the size of one memory arena chunk mapped by mem-arena.
-const arenaChunkSize = 1 << 20
+// ArenaChunkSize is the size of one memory arena chunk mapped by mem-arena.
+const ArenaChunkSize = 1 << 20
 
 // prSetChildSubreaper is PR_SET_CHILD_SUBREAPER: making this process a
 // subreaper reparents orphaned descendants to it instead of init, which is
@@ -71,6 +71,8 @@ func registerCoreOps() {
 	RegisterOp(opMkdir, "mkdir", handleMkdir)
 	RegisterOp(opChdir, "chdir", handleChdir)
 	RegisterOp(opMkdtemp, "mkdtemp", handleMkdtemp)
+	RegisterOp(opMemsockRead, "memsock-read", handleMemsockRead)
+	RegisterOp(opMemsockSend, "memsock-send", handleMemsockSend)
 }
 
 // setSubreaper makes this process a child subreaper: orphaned descendants
@@ -112,6 +114,33 @@ func findMemChunk(chunks []memChunk, addr uintptr, n int) ([]byte, bool) {
 	return nil, false
 }
 
+// ConnFD returns the near number of this connection's socket in this
+// process: the activity fd the epoll package registers on root epollers so
+// a blocking epoll-wait wakes when new ops arrive.
+func (s *ServerConn) ConnFD() int { return s.fd }
+
+// AddArenaChunk records a server-side mapping in this connection's arena,
+// so mem-read/mem-write reach it; the mmach mmap handler registers every
+// anonymous mapping it makes.
+func (s *ServerConn) AddArenaChunk(base uintptr, data []byte) {
+	s.arena = append(s.arena, memChunk{base: base, data: data})
+}
+
+// DropArenaChunksBefore removes arena chunks at or above base: the munmap
+// handler forgets unmapped ranges so stale mem ops fail with EFAULT
+// instead of scribbling on dead memory.
+func (s *ServerConn) DropArenaChunk(addr, length uintptr) {
+	kept := s.arena[:0]
+	for _, chunk := range s.arena {
+		end := chunk.base + uintptr(len(chunk.data))
+		if addr >= chunk.base && end <= addr+length {
+			continue
+		}
+		kept = append(kept, chunk)
+	}
+	s.arena = kept
+}
+
 // runServer serves the main connection until the client disconnects.
 func runServer() int {
 	conn := os.NewFile(serverCommandFD, "rsyscall-command")
@@ -119,7 +148,7 @@ func runServer() int {
 		return 1
 	}
 	defer conn.Close()
-	if err := setCloexec(serverCommandFD); err != nil {
+	if err := SetCloexec(serverCommandFD); err != nil {
 		return 1
 	}
 	serveConn(&ServerConn{fd: serverCommandFD, file: conn})
@@ -157,7 +186,7 @@ func serveConn(s *ServerConn) {
 	}
 }
 
-// errnum reduces an error to a wire errno: known errnos pass through,
+// Errnum reduces an error to a wire errno: known errnos pass through,
 // anything else becomes 255 and the handler should send the error text as
 // the reply body so it survives the wire.
 func Errnum(err error) int32 {
@@ -174,7 +203,7 @@ func handlePing(s *ServerConn, payload []byte, fdArgs []int) ([]byte, []int, int
 
 // handleMemArena maps a fresh arena chunk and returns its base address.
 func handleMemArena(s *ServerConn, payload []byte, fdArgs []int) ([]byte, []int, int32) {
-	data, err := syscall.Mmap(-1, 0, arenaChunkSize, syscall.PROT_READ|syscall.PROT_WRITE, syscall.MAP_PRIVATE|syscall.MAP_ANONYMOUS)
+	data, err := syscall.Mmap(-1, 0, ArenaChunkSize, syscall.PROT_READ|syscall.PROT_WRITE, syscall.MAP_PRIVATE|syscall.MAP_ANONYMOUS)
 	if err != nil {
 		return nil, nil, Errnum(err)
 	}
@@ -184,7 +213,7 @@ func handleMemArena(s *ServerConn, payload []byte, fdArgs []int) ([]byte, []int,
 }
 
 // handleMemRead returns the memory at [addr, addr+len) from the arena. The
-// client chunks reads at maxBody, so larger requests are invalid.
+// client chunks reads at MaxBody, so larger requests are invalid.
 func handleMemRead(s *ServerConn, payload []byte, fdArgs []int) ([]byte, []int, int32) {
 	if len(payload) != 12 {
 		return nil, nil, int32(syscall.EINVAL)
@@ -216,6 +245,72 @@ func handleMemWrite(s *ServerConn, payload []byte, fdArgs []int) ([]byte, []int,
 	return nil, nil, 0
 }
 
+// handleMemsockRead reads exactly count bytes from the near fd into arena
+// memory at addr: the remote half of the socket memory transport, its
+// MSG_WAITALL. Payload: [near u32][addr u64][count u32].
+func handleMemsockRead(s *ServerConn, payload []byte, fdArgs []int) ([]byte, []int, int32) {
+	if len(fdArgs) != 0 || len(payload) != 16 {
+		return nil, nil, int32(syscall.EINVAL)
+	}
+	near := int(binary.LittleEndian.Uint32(payload[0:4]))
+	addr := uintptr(binary.LittleEndian.Uint64(payload[4:12]))
+	count := int(binary.LittleEndian.Uint32(payload[12:16]))
+	mem, ok := findMemChunk(s.arena, addr, count)
+	if !ok {
+		return nil, nil, int32(syscall.EFAULT)
+	}
+	total := 0
+	for total < count {
+		n, err := syscall.Read(near, mem[total:])
+		if n > 0 {
+			total += n
+		}
+		if err == syscall.EINTR {
+			continue
+		}
+		if err != nil {
+			return nil, nil, Errnum(err)
+		}
+		if n == 0 {
+			return nil, nil, int32(syscall.EIO) // peer closed mid-transfer
+		}
+	}
+	return binary.LittleEndian.AppendUint32(nil, uint32(total)), nil, 0
+}
+
+// handleMemsockSend writes exactly count bytes of arena memory at addr to
+// the near fd: the remote half of the socket memory transport. Payload:
+// [near u32][addr u64][count u32].
+func handleMemsockSend(s *ServerConn, payload []byte, fdArgs []int) ([]byte, []int, int32) {
+	if len(fdArgs) != 0 || len(payload) != 16 {
+		return nil, nil, int32(syscall.EINVAL)
+	}
+	near := int(binary.LittleEndian.Uint32(payload[0:4]))
+	addr := uintptr(binary.LittleEndian.Uint64(payload[4:12]))
+	count := int(binary.LittleEndian.Uint32(payload[12:16]))
+	mem, ok := findMemChunk(s.arena, addr, count)
+	if !ok {
+		return nil, nil, int32(syscall.EFAULT)
+	}
+	total := 0
+	for total < count {
+		n, err := syscall.Write(near, mem[total:])
+		if n > 0 {
+			total += n
+		}
+		if err == syscall.EINTR {
+			continue
+		}
+		if err != nil {
+			return nil, nil, Errnum(err)
+		}
+		if n == 0 {
+			return nil, nil, int32(syscall.EIO)
+		}
+	}
+	return binary.LittleEndian.AppendUint32(nil, uint32(total)), nil, 0
+}
+
 // handleFdDup dups a near fd and sends a copy to the parent, returning the
 // dup's near number.
 func handleFdDup(s *ServerConn, payload []byte, fdArgs []int) ([]byte, []int, int32) {
@@ -223,7 +318,7 @@ func handleFdDup(s *ServerConn, payload []byte, fdArgs []int) ([]byte, []int, in
 		return nil, nil, int32(syscall.EINVAL)
 	}
 	near := int(binary.LittleEndian.Uint32(payload[0:4]))
-	dup, errno := dupFD(near, 10)
+	dup, errno := DupFD(near, 10)
 	if errno != 0 {
 		return nil, nil, int32(errno)
 	}
@@ -335,7 +430,7 @@ type execFdSlot struct {
 func installExecFds(s *ServerConn, fdArgs []int) int32 {
 	// Targets run 3..3+252 and near fds live at >= 10, so relocating the
 	// socket above both keeps it out of every target's way.
-	dupfd, errno := dupFD(s.fd, 512)
+	dupfd, errno := DupFD(s.fd, 512)
 	if errno != 0 {
 		CloseFds(fdArgs)
 		return int32(errno)
@@ -351,7 +446,7 @@ func installExecFds(s *ServerConn, fdArgs []int) int32 {
 		if r1, _, errno := syscall.Syscall(syscall.SYS_FCNTL, uintptr(target), syscall.F_GETFD, 0); errno == 0 {
 			// A runtime fd occupies the target; move it aside so the
 			// program's fd can take the number.
-			aside, derrno := dupFD(int(r1), 512)
+			aside, derrno := DupFD(int(r1), 512)
 			if derrno != 0 {
 				undoExecFds(slots)
 				CloseFds(fdArgs[i:])

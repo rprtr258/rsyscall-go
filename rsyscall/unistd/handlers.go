@@ -29,7 +29,7 @@ func handleOpen(s *rsyscall.ServerConn, payload []byte, fdArgs []int) ([]byte, [
 	if err != nil {
 		return fail(err)
 	}
-	near, errno := nearFD(fd)
+	near, errno := nearFDImpl(fd)
 	if errno != 0 {
 		return nil, nil, errno
 	}
@@ -54,7 +54,7 @@ func handleOpenat(s *rsyscall.ServerConn, payload []byte, fdArgs []int) ([]byte,
 	if err != nil {
 		return fail(err)
 	}
-	near, errno := nearFD(fd)
+	near, errno := nearFDImpl(fd)
 	if errno != 0 {
 		return nil, nil, errno
 	}
@@ -299,11 +299,11 @@ func handlePipe2(s *rsyscall.ServerConn, payload []byte, fdArgs []int) ([]byte, 
 	if err := syscall.Pipe2(fds[:], int(u32le(payload))); err != nil {
 		return fail(err)
 	}
-	read, errno := nearFD(fds[0])
+	read, errno := nearFDImpl(fds[0])
 	if errno != 0 {
 		return nil, nil, errno
 	}
-	write, errno := nearFD(fds[1])
+	write, errno := nearFDImpl(fds[1])
 	if errno != 0 {
 		syscall.Close(read)
 		return nil, nil, errno

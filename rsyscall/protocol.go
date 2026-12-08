@@ -28,7 +28,7 @@ const (
 	SCMMaxFd = 253
 
 	// MaxPayload is the largest request payload, bounded by the u16
-	// payload_len field.
+	// payload_len field. Domain packages size their op fields against it.
 	MaxPayload = 0xFFFF
 
 	// MaxBody is the largest reply body: the u16 body length field minus
@@ -37,14 +37,14 @@ const (
 	MaxBody = 0xFFFF - 2
 )
 
-// cmsgSpaceMax sizes the oob control buffer for receiving requests: rights
+// CmsgSpaceMax sizes the oob control buffer for receiving requests: rights
 // arrive with the first byte of a message, so the first recvmsg must always
 // have room for the largest legal SCM_RIGHTS message or excess fds are
 // truncated away and lost.
-var cmsgSpaceMax = syscall.CmsgSpace(4 * SCMMaxFd)
+var CmsgSpaceMax = syscall.CmsgSpace(4 * SCMMaxFd)
 
-// buildRequest assembles one request: op, fdcount, payload length, payload.
-func buildRequest(op byte, fdcount int, payload []byte) []byte {
+// BuildRequest assembles one request: op, fdcount, payload length, payload.
+func BuildRequest(op byte, fdcount int, payload []byte) []byte {
 	buf := make([]byte, 4, 4+len(payload))
 	buf[0] = op
 	buf[1] = byte(fdcount)
@@ -79,8 +79,8 @@ func CloseFds(fds []int) {
 	}
 }
 
-// setCloexec sets the close-on-exec flag on fd.
-func setCloexec(fd int) error {
+// SetCloexec sets the close-on-exec flag on fd.
+func SetCloexec(fd int) error {
 	_, _, errno := syscall.Syscall(syscall.SYS_FCNTL, uintptr(fd), syscall.F_SETFD, syscall.FD_CLOEXEC)
 	if errno != 0 {
 		return errno
@@ -88,9 +88,9 @@ func setCloexec(fd int) error {
 	return nil
 }
 
-// setFD sets the F_SETFD flag word of fd: FD_CLOEXEC to set close-on-exec,
+// SetFD sets the F_SETFD flag word of fd: FD_CLOEXEC to set close-on-exec,
 // 0 to clear it before an exec installs the fd in a program.
-func setFD(fd int, flags int) error {
+func SetFD(fd int, flags int) error {
 	_, _, errno := syscall.Syscall(syscall.SYS_FCNTL, uintptr(fd), syscall.F_SETFD, uintptr(flags))
 	if errno != 0 {
 		return errno
@@ -98,10 +98,10 @@ func setFD(fd int, flags int) error {
 	return nil
 }
 
-// dupFD dups fd to the lowest free number >= min, with close-on-exec set.
+// DupFD dups fd to the lowest free number >= min, with close-on-exec set.
 // The kernel does the scanning, so the result avoids 0-3 and any runtime
 // fds when min is 10.
-func dupFD(fd int, min int) (int, syscall.Errno) {
+func DupFD(fd int, min int) (int, syscall.Errno) {
 	newfd, _, errno := syscall.Syscall(syscall.SYS_FCNTL, uintptr(fd), syscall.F_DUPFD_CLOEXEC, uintptr(min))
 	if errno != 0 {
 		return -1, errno
@@ -128,7 +128,7 @@ func sendReply(s *ServerConn, errno int32, body []byte, retFds []int) error {
 // runs; the originals are closed. The handler owns the near fds afterward.
 func readRequest(s *ServerConn) (op byte, payload []byte, fdArgs []int, err error) {
 	var head [4]byte
-	oob := make([]byte, cmsgSpaceMax)
+	oob := make([]byte, CmsgSpaceMax)
 	n, oobn, _, _, rerr := syscall.Recvmsg(s.fd, head[:], oob, 0)
 	if rerr != nil {
 		return 0, nil, nil, rerr
@@ -157,7 +157,7 @@ func readRequest(s *ServerConn) (op byte, payload []byte, fdArgs []int, err erro
 	}
 	nears := make([]int, len(rcvFds))
 	for i, fd := range rcvFds {
-		near, errno := dupFD(fd, 10)
+		near, errno := DupFD(fd, 10)
 		if errno != 0 {
 			CloseFds(rcvFds)
 			CloseFds(nears[:i])

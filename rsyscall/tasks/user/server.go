@@ -105,7 +105,7 @@ func handleUnshareUser(s *rsyscall.ServerConn, payload []byte, fdArgs []int) ([]
 	// the socket itself: serveConn's own sendReply fails with EBADF, it
 	// stops serving, and the process exits — leaving the re-exec'd server
 	// as the thread's server.
-	handoff, errno := dupFD(serverCommandFD, 512)
+	handoff, errno := rsyscall.DupFD(serverCommandFD, 512)
 	if errno != 0 {
 		return []byte("rsyscall/tasks/user: dup for the handoff reply: " + errno.Error()), nil, int32(errno)
 	}
@@ -146,7 +146,7 @@ func childFlow(pipeA, pipeB [2]int, exec *execBuffers) {
 	}
 	syscall.Close(pipeB[0])
 	// The command socket must survive the exec for the re-exec'd server.
-	if err := setFD(serverCommandFD, 0); err != nil {
+	if err := rsyscall.SetFD(serverCommandFD, 0); err != nil {
 		syscall.Exit(255)
 	}
 	syscall.RawSyscall6(syscall.SYS_EXECVE, exec.pathPtr(), exec.argvPtr(), exec.envpPtr(), 0, 0, 0)

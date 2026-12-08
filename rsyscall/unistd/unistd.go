@@ -86,18 +86,17 @@ func nextNul(buf []byte) (string, []byte, bool) {
 	return "", nil, false
 }
 
-// nearFD dups a just-created fd to a fresh number >= 10 with close-on-exec
+// nearFDImpl dups a just-created fd to a fresh number >= 10 with close-on-exec
 // set, matching the protocol's near-fd convention (near fds live at >= 10,
 // so they stay clear of the server's runtime fds and of exec's target
 // slots 3,4,5), and closes the original.
-func nearFD(fd int) (int, int32) {
-	newfd, _, errno := syscall.Syscall(syscall.SYS_FCNTL, uintptr(fd), syscall.F_DUPFD_CLOEXEC, 10)
+func nearFDImpl(fd int) (int, int32) {
+	newfd, errno := rsyscall.DupFD(fd, 10)
+	syscall.Close(fd)
 	if errno != 0 {
-		syscall.Close(fd)
 		return -1, int32(errno)
 	}
-	syscall.Close(fd)
-	return int(newfd), 0
+	return newfd, 0
 }
 
 // direntBuf returns a buffer aligned for linux_dirent64's u64 fields,

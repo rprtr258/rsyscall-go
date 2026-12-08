@@ -29,6 +29,8 @@ const (
 	opSchedYield        byte = 0x5B
 	opNice              byte = 0x5C
 	opNamespaceIdentify byte = 0x5D
+	opProcVMRead        byte = 0x5E
+	opProcVMWrite       byte = 0x5F
 )
 
 // init registers this package's ops; the re-exec'd test binary runs every
@@ -48,6 +50,8 @@ func init() {
 	rsyscall.RegisterOp(opSchedYield, "sched_yield", handleSchedYield)
 	rsyscall.RegisterOp(opNice, "nice", handleNice)
 	rsyscall.RegisterOp(opNamespaceIdentify, "ns-ident", handleNamespaceIdentify)
+	rsyscall.RegisterOp(opProcVMRead, "procvm-read", handleProcVMRead)
+	rsyscall.RegisterOp(opProcVMWrite, "procvm-write", handleProcVMWrite)
 }
 
 // rejectFds closes fds transmitted with ops that take none, so a buggy
@@ -59,26 +63,16 @@ func rejectFds(fdArgs []int) int32 {
 	return int32(syscall.EINVAL)
 }
 
-// mmapPageShift returns log2 of the system page size, which the raw mmap
-// syscall takes its offset argument in.
-func mmapPageShift() uint {
-	for shift := uint(0); ; shift++ {
-		if 1<<shift >= os.Getpagesize() {
-			return shift
-		}
+// mmap maps in the server's address space for the mmap handler. Hint
+// addresses (MAP_FIXED callers) are rejected: this port's mmap users pass
+// nil hints. A negative fd is the anonymous-map convention.
+func mmap(addr uintptr, length uint64, prot, flags uint32, fd int32, offset uint64) ([]byte, error) {
+	if addr != 0 {
+		return nil, syscall.EOPNOTSUPP
 	}
-}
-
-// mmap issues the raw mmap(2) syscall for the server handler: Go's
-// syscall.Mmap wrapper cannot pass a hint address, which MAP_FIXED callers
-// need. A negative fd (the anonymous convention) truncates to the kernel's
-// int.
-func mmap(addr uintptr, length uint64, prot, flags uint32, fd int32, offset uint64) (uintptr, error) {
-	r1, _, errno := syscall.Syscall6(syscall.SYS_MMAP, uintptr(addr), uintptr(length), uintptr(prot), uintptr(flags), uintptr(int64(fd)), uintptr(offset)>>mmapPageShift())
-	if errno != 0 {
-		return 0, errnoErr(errno)
-	}
-	return r1, nil
+	// syscall.Mmap does the page-shifted offset itself and returns a
+	// properly typed slice, keeping the pointer conversion stdlib-owned.
+	return syscall.Mmap(int(int64(fd)), int64(offset), int(length), int(prot), int(flags))
 }
 
 // handleMmap maps memory in the server's address space. The payload is
@@ -101,7 +95,13 @@ func handleMmap(s *rsyscall.ServerConn, payload []byte, fdArgs []int) ([]byte, [
 	if err != nil {
 		return nil, nil, rsyscall.Errnum(err)
 	}
-	return binary.LittleEndian.AppendUint64(nil, uint64(mapped)), nil, 0
+	// Anonymous private maps are arena chunks: register them so the
+	// mem-read/mem-write ops reach them. File-backed maps stay out —
+	// their lifetime isn't ours to track.
+	if fd == -1 {
+		s.AddArenaChunk(uintptr(unsafe.Pointer(&mapped[0])), mapped)
+	}
+	return binary.LittleEndian.AppendUint64(nil, uint64(uintptr(unsafe.Pointer(&mapped[0])))), nil, 0
 }
 
 // handleMunmap unmaps a range of the server's address space.
@@ -112,6 +112,9 @@ func handleMunmap(s *rsyscall.ServerConn, payload []byte, fdArgs []int) ([]byte,
 	addr := uintptr(binary.LittleEndian.Uint64(payload[0:8]))
 	length := uintptr(binary.LittleEndian.Uint64(payload[8:16]))
 	_, _, errno := syscall.RawSyscall(syscall.SYS_MUNMAP, addr, length, 0)
+	if errno == 0 {
+		s.DropArenaChunk(addr, length)
+	}
 	return nil, nil, int32(errno)
 }
 
@@ -357,4 +360,42 @@ func handleNice(s *rsyscall.ServerConn, payload []byte, fdArgs []int) ([]byte, [
 		return nil, nil, int32(errno)
 	}
 	return binary.LittleEndian.AppendUint64(nil, uint64(int64(nice))), nil, 0
+}
+
+// handleProcVMRead returns the memory at [addr, addr+n) in this process,
+// read with process_vm_readv so unmapped addresses fail with EFAULT
+// instead of faulting the server.
+func handleProcVMRead(s *rsyscall.ServerConn, payload []byte, fdArgs []int) ([]byte, []int, int32) {
+	if fdArgs != nil {
+		return nil, nil, rejectFds(fdArgs)
+	}
+	if len(payload) != 12 {
+		return nil, nil, int32(syscall.EINVAL)
+	}
+	addr := uintptr(binary.LittleEndian.Uint64(payload[0:8]))
+	length := binary.LittleEndian.Uint32(payload[8:12])
+	if length > rsyscall.MaxBody {
+		return nil, nil, int32(syscall.EINVAL)
+	}
+	data, err := procvmSelfRead(os.Getpid(), addr, int(length))
+	if err != nil {
+		return nil, nil, rsyscall.Errnum(err)
+	}
+	return data, nil, 0
+}
+
+// handleProcVMWrite writes the payload bytes at addr in this process, with
+// process_vm_writev so unmapped addresses fail with EFAULT.
+func handleProcVMWrite(s *rsyscall.ServerConn, payload []byte, fdArgs []int) ([]byte, []int, int32) {
+	if fdArgs != nil {
+		return nil, nil, rejectFds(fdArgs)
+	}
+	if len(payload) < 8 {
+		return nil, nil, int32(syscall.EINVAL)
+	}
+	addr := uintptr(binary.LittleEndian.Uint64(payload[0:8]))
+	if err := procvmSelfWrite(os.Getpid(), addr, payload[8:]); err != nil {
+		return nil, nil, rsyscall.Errnum(err)
+	}
+	return nil, nil, 0
 }
