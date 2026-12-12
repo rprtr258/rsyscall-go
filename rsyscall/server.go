@@ -2,226 +2,482 @@ package rsyscall
 
 import (
 	"encoding/binary"
-	"io"
+	"fmt"
 	"os"
 	"strings"
 	"syscall"
+	"unsafe"
 )
 
-// Cloned threads are backed by this process itself, re-exec'd with
-// serverEnvVar set: it serves its parent's syscalls over the command socket
-// until the parent closes the socket or execs a program in it.
+// serverEnvVar marks a process as a syscall server; the re-exec'd binary
+// serves syscalls on the socketpair passed as extra file descriptor 3.
+const serverEnvVar = "RSYSCALL_SERVER"
 
-const (
-	serverEnvVar    = "RSYSCALL_SERVER"
-	serverCommandFD = 3 // the command socket, passed as an extra file
-)
+// serverCommandFD is the extra file descriptor carrying the command socket.
+const serverCommandFD = 3
 
-const (
-	opMkdir byte = iota + 1
-	opChdir
-	opMkdtemp
-	opSocket
-	opExec
-)
+// arenaChunkSize is the size of one memory arena chunk mapped by mem-arena.
+const arenaChunkSize = 1 << 20
+
+// prSetChildSubreaper is PR_SET_CHILD_SUBREAPER: making this process a
+// subreaper reparents orphaned descendants to it instead of init, which is
+// what lets the parent monitor threads whose forker exited.
+const prSetChildSubreaper = 36
 
 func init() {
-	if os.Getenv(serverEnvVar) != "1" {
+	registerCoreOps()
+	if os.Getenv(serverEnvVar) == "1" {
+		// Serving starts from ServeIfServer, never from init: an init that
+		// serves or exits would run before every importer's init, whose
+		// op registrations ("Op number registry") would then be
+		// missing in every server process.
 		return
 	}
-	os.Exit(runServer())
+	// Only the top-level process is a child subreaper: threads orphaned by
+	// an exiting forker reparent to it, where the monitor can reap them
+	// locally. Servers must not become subreapers, or orphans would stop at
+	// the first living ancestor server instead of reaching the parent.
+	setSubreaper()
 }
 
-// handleOp performs one request against this process. It returns the
-// connection to keep serving requests on, since exec moves it: the fds
-// installed for the exec'd program need the low fd numbers that the command
-// socket currently occupies.
-func handleOp(
-	op byte,
-	payload []byte,
-	fds []int,
-	conn *os.File,
-) (*os.File, error) {
-	switch op {
-	case opMkdir:
-		return conn, replyErrno(conn, errnum(syscall.Mkdir(string(payload), 0o777)))
-	case opChdir:
-		return conn, replyErrno(conn, errnum(syscall.Chdir(string(payload))))
-	case opMkdtemp:
-		dir, err := os.MkdirTemp("", "")
-		if rerr := replyErrno(conn, errnum(err)); rerr != nil {
-			return conn, rerr
-		}
-		if err != nil {
-			return conn, nil
-		}
-		return conn, replyPath(conn, dir)
-	case opSocket:
-		domain := binary.LittleEndian.Uint32(payload[0:4])
-		typ := binary.LittleEndian.Uint32(payload[4:8])
-		fd, err := syscall.Socket(int(domain), int(typ), 0)
-		if err != nil {
-			return conn, replyErrno(conn, errnum(err))
-		}
-		var buf [4]byte // errno 0: success
-		if err := syscall.Sendmsg(int(conn.Fd()), buf[:], syscall.UnixRights(fd), nil, 0); err != nil {
-			_ = syscall.Close(fd)
-			return conn, err
-		}
-		syscall.Close(fd) // the parent owns the received duplicate now
-		return conn, nil
-	case opExec:
-		return execCmd(payload, fds, conn)
+// ServeIfServer serves the syscall protocol on the command socket and
+// exits the process when the connection ends. It must be the first call in
+// main of every binary that can be started as a syscall server — any
+// binary whose threads get cloned, and test binaries via TestMain — and
+// returns immediately in a regular process. Serving from here means every
+// package imported by the binary has finished its init, so each package's
+// ops are registered on the server side too.
+func ServeIfServer() {
+	if os.Getenv(serverEnvVar) == "1" {
+		os.Exit(runServer())
 	}
-	return conn, nil
 }
 
-// execCmd execs the program, installing fds as file descriptors 3, 4, ...
-// for it, so that they are inherited across the exec.
-func execCmd(payload []byte, fds []int, conn *os.File) (*os.File, error) {
-	argv := strings.Split(string(payload), "\x00")
-	if len(fds) > 0 {
-		// move the command socket out of the low fd numbers first, keeping
-		// it usable for an error reply if the exec fails
-		dupfd, _, errno := syscall.Syscall(syscall.SYS_FCNTL, uintptr(serverCommandFD), syscall.F_DUPFD_CLOEXEC, 10)
-		if errno != 0 {
-			return conn, errno
-		}
-		conn.Close()
-		conn = os.NewFile(dupfd, "rsyscall-command")
-		for i := range fds {
-			target := 3 + i
-			// refuse to clobber an fd we don't own, like one the Go runtime
-			// created; the parent gets EBUSY back
-			if _, _, errno := syscall.Syscall(syscall.SYS_FCNTL, uintptr(target), syscall.F_GETFD, 0); errno == 0 {
-				return conn, replyErrno(conn, errnum(syscall.EBUSY))
-			}
-			// dup3 clears CLOEXEC on the new descriptor, so the exec'd
-			// program inherits it
-			if err := syscall.Dup3(fds[i], target, 0); err != nil {
-				return conn, replyErrno(conn, errnum(err))
-			}
-			syscall.Close(fds[i])
-		}
-	}
-	// On success this never returns: the kernel closes the command
-	// socket and the parent sees EOF. On failure the thread stays
-	// usable and the error goes back to the parent.
-	if err := syscall.Exec(argv[0], argv, envWithout(serverEnvVar)); err != nil {
-		return conn, replyErrno(conn, errnum(err))
-	}
-	return conn, nil
+// registerCoreOps registers every op core owns. Domain packages register
+// their own ops in their init.
+func registerCoreOps() {
+	RegisterOp(opPing, "ping", handlePing)
+	RegisterOp(opSpawn, "spawn", handleSpawn)
+	RegisterOp(opWaitpid, "waitpid", handleWaitpid)
+	RegisterOp(opExit, "exit", handleExit)
+	RegisterOp(opMemArena, "mem-arena", handleMemArena)
+	RegisterOp(opMemRead, "mem-read", handleMemRead)
+	RegisterOp(opMemWrite, "mem-write", handleMemWrite)
+	RegisterOp(opFdDup, "fd-dup", handleFdDup)
+	RegisterOp(opFdClose, "fd-close", handleFdClose)
+	RegisterOp(opAttachMonitor, "attach-monitor", handleAttachMonitor)
+	RegisterOp(opExec, "exec", handleExec)
+	RegisterOp(opFdInstall, "fd-install", handleFdInstall)
+	RegisterOp(opMkdir, "mkdir", handleMkdir)
+	RegisterOp(opChdir, "chdir", handleChdir)
+	RegisterOp(opMkdtemp, "mkdtemp", handleMkdtemp)
 }
 
+// setSubreaper makes this process a child subreaper: orphaned descendants
+// reparent to it instead of init. Best-effort, since on a kernel without
+// subreapers the failure mode is orphaned threads reparenting to init,
+// which monitoring tolerates.
+func setSubreaper() {
+	syscall.RawSyscall(syscall.SYS_PRCTL, prSetChildSubreaper, 1, 0)
+}
+
+// ServerConn is the server-side handle for one client connection. Handlers
+// run syscalls directly in this process; s carries the connection socket
+// and per-connection state.
+type ServerConn struct {
+	fd    int
+	file  *os.File
+	arena []memChunk
+	// exitAfterReply makes serveConn return after the next reply, which
+	// exits the server (op 0x03 exit).
+	exitAfterReply bool
+}
+
+// memChunk is one mapped arena chunk. Base is the address the chunk starts
+// at; the parent-side allocator refers to memory by these addresses.
+type memChunk struct {
+	base uintptr
+	data []byte
+}
+
+// findMemChunk returns the bytes of the chunk containing [addr, addr+n).
+func findMemChunk(chunks []memChunk, addr uintptr, n int) ([]byte, bool) {
+	for _, chunk := range chunks {
+		end := chunk.base + uintptr(len(chunk.data))
+		if addr >= chunk.base && addr+uintptr(n) <= end {
+			offset := addr - chunk.base
+			return chunk.data[offset : offset+uintptr(n)], true
+		}
+	}
+	return nil, false
+}
+
+// runServer serves the main connection until the client disconnects.
 func runServer() int {
 	conn := os.NewFile(serverCommandFD, "rsyscall-command")
 	if conn == nil {
 		return 1
 	}
 	defer conn.Close()
-	// The command socket must not leak into an exec'd program; the kernel
-	// closing it during exec is how the parent learns that exec succeeded.
 	if err := setCloexec(serverCommandFD); err != nil {
 		return 1
 	}
+	serveConn(&ServerConn{fd: serverCommandFD, file: conn})
+	return 0
+}
+
+// serveConn serves requests on one connection until the client disconnects
+// or a protocol error occurs. Each connection runs in its own goroutine.
+func serveConn(s *ServerConn) {
 	for {
-		op, payload, fds, err := readRequest(conn)
+		op, payload, fdArgs, err := readRequest(s)
 		if err != nil {
-			return 0 // the parent closed the connection
+			return
 		}
-		newConn, err := handleOp(op, payload, fds, conn)
-		if err != nil {
-			return 1
+		handler, ok := lookupOp(op)
+		if !ok {
+			// The near fds were never handed to a handler, so they must
+			// not leak into the server's fd table.
+			CloseFds(fdArgs)
+			msg := []byte(fmt.Sprintf("unregistered op %#02x", op))
+			if sendReply(s, int32(syscall.EINVAL), msg, nil) != nil {
+				return
+			}
+			continue
 		}
-		conn = newConn
-	}
-}
-
-// readRequest reads one request, along with any file descriptors sent with
-// it: rights are delivered with the first bytes of the request, so they are
-// captured by the first recvmsg regardless of how the request is split.
-func readRequest(conn *os.File) (byte, []byte, []int, error) {
-	oob := make([]byte, 256)
-	head := make([]byte, 3)
-	n, oobn, _, _, err := syscall.Recvmsg(int(conn.Fd()), head, oob, 0)
-	if err != nil {
-		return 0, nil, nil, err
-	}
-	if n < len(head) {
-		if _, err := io.ReadFull(conn, head[n:]); err != nil {
-			return 0, nil, nil, err
+		body, retFds, errno := handler(s, payload, fdArgs)
+		if sendErr := sendReply(s, errno, body, retFds); sendErr != nil {
+			// The reply was lost, so the fds it carried are unreferenced.
+			CloseFds(retFds)
+			return
+		}
+		if s.exitAfterReply {
+			return
 		}
 	}
-	fds, err := parseRights(oob[:oobn])
-	if err != nil {
-		return 0, nil, nil, err
-	}
-	payload := make([]byte, binary.LittleEndian.Uint16(head[1:3]))
-	if _, err := io.ReadFull(conn, payload); err != nil {
-		return 0, nil, nil, err
-	}
-	return head[0], payload, fds, nil
 }
 
-func parseRights(oob []byte) ([]int, error) {
-	if len(oob) == 0 {
-		return nil, nil
-	}
-	msgs, err := syscall.ParseSocketControlMessage(oob)
-	if err != nil {
-		return nil, err
-	}
-	var fds []int
-	for _, msg := range msgs {
-		rights, err := syscall.ParseUnixRights(&msg)
-		if err != nil {
-			return nil, err
-		}
-		fds = append(fds, rights...)
-	}
-	return fds, nil
-}
-
-func replyErrno(conn *os.File, errno int32) error {
-	var buf [4]byte
-	binary.LittleEndian.PutUint32(buf[:], uint32(errno))
-	_, err := conn.Write(buf[:])
-	return err
-}
-
-func replyPath(conn *os.File, path string) error {
-	buf := make([]byte, 2, 2+len(path))
-	binary.LittleEndian.PutUint16(buf[:2], uint16(len(path)))
-	buf = append(buf, path...)
-	_, err := conn.Write(buf)
-	return err
-}
-
-func errnum(err error) int32 {
-	if err == nil {
-		return 0
-	}
+// errnum reduces an error to a wire errno: known errnos pass through,
+// anything else becomes 255 and the handler should send the error text as
+// the reply body so it survives the wire.
+func Errnum(err error) int32 {
 	if errno, ok := err.(syscall.Errno); ok {
 		return int32(errno)
 	}
 	return 255
 }
 
-func envWithout(name string) []string {
-	prefix := name + "="
-	var env []string
-	for _, kv := range os.Environ() {
-		if !strings.HasPrefix(kv, prefix) {
-			env = append(env, kv)
+// handlePing serves a ping: an empty success reply proves the connection is alive.
+func handlePing(s *ServerConn, payload []byte, fdArgs []int) ([]byte, []int, int32) {
+	return nil, nil, 0
+}
+
+// handleMemArena maps a fresh arena chunk and returns its base address.
+func handleMemArena(s *ServerConn, payload []byte, fdArgs []int) ([]byte, []int, int32) {
+	data, err := syscall.Mmap(-1, 0, arenaChunkSize, syscall.PROT_READ|syscall.PROT_WRITE, syscall.MAP_PRIVATE|syscall.MAP_ANONYMOUS)
+	if err != nil {
+		return nil, nil, Errnum(err)
+	}
+	base := uintptr(unsafe.Pointer(&data[0]))
+	s.arena = append(s.arena, memChunk{base: base, data: data})
+	return binary.LittleEndian.AppendUint64(nil, uint64(base)), nil, 0
+}
+
+// handleMemRead returns the memory at [addr, addr+len) from the arena. The
+// client chunks reads at maxBody, so larger requests are invalid.
+func handleMemRead(s *ServerConn, payload []byte, fdArgs []int) ([]byte, []int, int32) {
+	if len(payload) != 12 {
+		return nil, nil, int32(syscall.EINVAL)
+	}
+	addr := uintptr(binary.LittleEndian.Uint64(payload[0:8]))
+	length := binary.LittleEndian.Uint32(payload[8:12])
+	if length > MaxBody {
+		return nil, nil, int32(syscall.EINVAL)
+	}
+	data, ok := findMemChunk(s.arena, uintptr(addr), int(length))
+	if !ok {
+		return nil, nil, int32(syscall.EFAULT)
+	}
+	return data, nil, 0
+}
+
+// handleMemWrite writes the payload bytes at addr in the arena.
+func handleMemWrite(s *ServerConn, payload []byte, fdArgs []int) ([]byte, []int, int32) {
+	if len(payload) < 8 {
+		return nil, nil, int32(syscall.EINVAL)
+	}
+	addr := uintptr(binary.LittleEndian.Uint64(payload[0:8]))
+	data := payload[8:]
+	mem, ok := findMemChunk(s.arena, addr, len(data))
+	if !ok {
+		return nil, nil, int32(syscall.EFAULT)
+	}
+	copy(mem, data)
+	return nil, nil, 0
+}
+
+// handleFdDup dups a near fd and sends a copy to the parent, returning the
+// dup's near number.
+func handleFdDup(s *ServerConn, payload []byte, fdArgs []int) ([]byte, []int, int32) {
+	if len(payload) != 4 {
+		return nil, nil, int32(syscall.EINVAL)
+	}
+	near := int(binary.LittleEndian.Uint32(payload[0:4]))
+	dup, errno := dupFD(near, 10)
+	if errno != 0 {
+		return nil, nil, int32(errno)
+	}
+	return binary.LittleEndian.AppendUint32(nil, uint32(dup)), []int{dup}, 0
+}
+
+// handleFdClose closes a near fd in the server.
+func handleFdClose(s *ServerConn, payload []byte, fdArgs []int) ([]byte, []int, int32) {
+	if len(payload) != 4 {
+		return nil, nil, int32(syscall.EINVAL)
+	}
+	near := int(binary.LittleEndian.Uint32(payload[0:4]))
+	if err := syscall.Close(near); err != nil {
+		return nil, nil, Errnum(err)
+	}
+	return nil, nil, 0
+}
+
+// handleFdInstall registers the request's fdArgs as near fds and returns their
+// near numbers in position order. The readRequest layer has already dup'd
+// them to fresh numbers >= 10, so installation is just naming them.
+func handleFdInstall(s *ServerConn, payload []byte, fdArgs []int) ([]byte, []int, int32) {
+	var body []byte
+	for _, fd := range fdArgs {
+		body = binary.LittleEndian.AppendUint32(body, uint32(fd))
+	}
+	return body, nil, 0
+}
+
+// handleAttachMonitor turns the transmitted socketpair end into an additional
+// served connection, on which the monitor traffic flows independently of
+// the main connection.
+func handleAttachMonitor(s *ServerConn, payload []byte, fdArgs []int) ([]byte, []int, int32) {
+	if len(fdArgs) != 1 {
+		return nil, nil, int32(syscall.EINVAL)
+	}
+	conn := os.NewFile(uintptr(fdArgs[0]), "rsyscall-monitor")
+	go serveConn(&ServerConn{fd: fdArgs[0], file: conn})
+	return nil, nil, 0
+}
+
+// handleExec execs a program in this server, installing the transmitted
+// fds at 3, 4, 5, ... The payload is argc u16 LE followed by the argv
+// entries and then the caller's extra environment entries, each
+// NUL-terminated; Env is layered over this server's environment minus the
+// server marker. On success the process is replaced and the connection
+// closes under the client; on failure the thread stays usable and the
+// errno is returned.
+func handleExec(s *ServerConn, payload []byte, fdArgs []int) ([]byte, []int, int32) {
+	if len(payload) < 2 {
+		CloseFds(fdArgs)
+		return []byte("empty exec payload"), nil, 255
+	}
+	argc := int(binary.LittleEndian.Uint16(payload[0:2]))
+	rest := payload[2:]
+	argv := make([]string, 0, argc)
+	for i := 0; i < argc; i++ {
+		arg, rem, errno := nextNulString(rest)
+		if errno != 0 {
+			CloseFds(fdArgs)
+			return nil, nil, errno
 		}
+		argv = append(argv, arg)
+		rest = rem
+	}
+	var extraEnv []string
+	for len(rest) > 0 {
+		kv, rem, errno := nextNulString(rest)
+		if errno != 0 {
+			CloseFds(fdArgs)
+			return nil, nil, errno
+		}
+		extraEnv = append(extraEnv, kv)
+		rest = rem
+	}
+	if len(argv) == 0 || argv[0] == "" {
+		CloseFds(fdArgs)
+		return []byte("empty exec path"), nil, 255
+	}
+	if len(fdArgs) > 0 {
+		if errno := installExecFds(s, fdArgs); errno != 0 {
+			return nil, nil, errno
+		}
+	}
+	env := envLayered(envWithout(serverEnvVar), extraEnv)
+	err := syscall.Exec(argv[0], argv, env)
+	// syscall.Exec only returns on failure.
+	return []byte(err.Error()), nil, Errnum(err)
+}
+
+// execFdSlot records one exec fd target: aside holds the fd the server had
+// there before the install (relocated out of the way), or -1 when the slot
+// was free. flags are the relocated fd's F_GETFD flags, restored with it.
+type execFdSlot struct {
+	target int
+	aside  int
+	flags  int
+}
+
+// installExecFds installs the transmitted fds at 3, 4, 5, ... in order,
+// clearing the command socket out of the way first. The server's runtime
+// keeps bookkeeping fds in the low range (netpoll pipes, cgroup files),
+// which must neither fail the exec nor be lost: each occupant of a target
+// moves to a dup above the whole target range, and if the exec fails,
+// undoExecFds puts every relocation back so the server keeps running as
+// before the attempt. The command socket stays at its new number after a
+// failed exec; its ServerConn already points there. On any failure every
+// transmitted fd is closed and the errno is returned.
+func installExecFds(s *ServerConn, fdArgs []int) int32 {
+	// Targets run 3..3+252 and near fds live at >= 10, so relocating the
+	// socket above both keeps it out of every target's way.
+	dupfd, errno := dupFD(s.fd, 512)
+	if errno != 0 {
+		CloseFds(fdArgs)
+		return int32(errno)
+	}
+	s.file.Close()
+	s.file = os.NewFile(uintptr(dupfd), "rsyscall-command")
+	s.fd = dupfd
+
+	var slots []execFdSlot
+	for i, near := range fdArgs {
+		target := 3 + i
+		slot := execFdSlot{target: target, aside: -1}
+		if r1, _, errno := syscall.Syscall(syscall.SYS_FCNTL, uintptr(target), syscall.F_GETFD, 0); errno == 0 {
+			// A runtime fd occupies the target; move it aside so the
+			// program's fd can take the number.
+			aside, derrno := dupFD(int(r1), 512)
+			if derrno != 0 {
+				undoExecFds(slots)
+				CloseFds(fdArgs[i:])
+				return int32(derrno)
+			}
+			slot.aside = aside
+			slot.flags = int(r1)
+			syscall.Close(target)
+		} else if errno != syscall.EBADF {
+			undoExecFds(slots)
+			CloseFds(fdArgs[i:])
+			return int32(errno)
+		}
+		if err := syscall.Dup3(near, target, 0); err != nil {
+			// The failed target's slot is free again, so its recorded
+			// state undoes to the same place; the near fd is unconsumed.
+			undoExecFds(append(slots, slot))
+			CloseFds(fdArgs[i:])
+			return Errnum(err)
+		}
+		slots = append(slots, slot)
+		syscall.Close(near)
+	}
+	return 0
+}
+
+// undoExecFds rolls installExecFds back: the program's fds leave their
+// targets and relocated fds return to them with their original fd flags,
+// so the server's fd table matches the state before the attempt.
+func undoExecFds(slots []execFdSlot) {
+	for i := len(slots) - 1; i >= 0; i-- {
+		slot := slots[i]
+		syscall.Close(slot.target)
+		if slot.aside >= 0 {
+			syscall.Dup3(slot.aside, slot.target, slot.flags)
+			syscall.Close(slot.aside)
+		}
+	}
+}
+
+// nextNulString parses one NUL-terminated string from the head of buf and
+// returns it with the remainder.
+func nextNulString(buf []byte) (string, []byte, int32) {
+	for i, b := range buf {
+		if b == 0 {
+			return string(buf[:i]), buf[i+1:], 0
+		}
+	}
+	return "", nil, int32(syscall.EINVAL)
+}
+
+// envWithout returns the environment without the named variable, so an
+// exec'd program does not itself run as a syscall server.
+func envWithout(name string) []string {
+	env := make([]string, 0, len(os.Environ()))
+	for _, kv := range os.Environ() {
+		if strings.HasPrefix(kv, name+"=") {
+			continue
+		}
+		env = append(env, kv)
 	}
 	return env
 }
 
-func setCloexec(fd int) error {
-	_, _, errno := syscall.Syscall(syscall.SYS_FCNTL, uintptr(fd), syscall.F_SETFD, syscall.FD_CLOEXEC)
-	if errno != 0 {
-		return errno
+// envLayered layers extra over base, later entries winning: an extra entry
+// replaces any base or earlier extra entry with the same name, and the
+// result carries no duplicate names — so first-match environments (glibc
+// getenv, Go's copyenv) and last-match ones (shell imports) both see the
+// layered value.
+func envLayered(base, extra []string) []string {
+	if len(extra) == 0 {
+		return base
 	}
-	return nil
+	last := make(map[string]int, len(extra))
+	for i, kv := range extra {
+		last[envKey(kv)] = i
+	}
+	out := make([]string, 0, len(base)+len(extra))
+	for _, kv := range base {
+		if _, overridden := last[envKey(kv)]; !overridden {
+			out = append(out, kv)
+		}
+	}
+	for i, kv := range extra {
+		if last[envKey(kv)] == i {
+			out = append(out, kv)
+		}
+	}
+	return out
+}
+
+// envKey returns the variable name of an environ entry.
+func envKey(kv string) string {
+	if i := strings.IndexByte(kv, '='); i >= 0 {
+		return kv[:i]
+	}
+	return kv
+}
+
+func handleMkdir(s *ServerConn, payload []byte, fdArgs []int) ([]byte, []int, int32) {
+	if err := syscall.Mkdir(string(payload), 0o777); err != nil {
+		return nil, nil, Errnum(err)
+	}
+	return nil, nil, 0
+}
+
+func handleChdir(s *ServerConn, payload []byte, fdArgs []int) ([]byte, []int, int32) {
+	if err := syscall.Chdir(string(payload)); err != nil {
+		return nil, nil, Errnum(err)
+	}
+	return nil, nil, 0
+}
+
+func handleMkdtemp(s *ServerConn, payload []byte, fdArgs []int) ([]byte, []int, int32) {
+	path, err := os.MkdirTemp("", "")
+	if err != nil {
+		return nil, nil, Errnum(err)
+	}
+	return []byte(path), nil, 0
+}
+
+// ServeFd serves the syscall protocol on one connection until the
+// connection ends: the same loop a command socket gets. Packages that
+// bootstrap a transport other than the command socketpair — stdio under
+// ssh, a persistent supervisor's accepted socket — call this after the
+// handover. fd and file refer to the same descriptor.
+func ServeFd(fd int, file *os.File) {
+	serveConn(&ServerConn{fd: fd, file: file})
 }

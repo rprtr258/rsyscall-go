@@ -17,6 +17,8 @@ import (
 	"integration/positiond"
 	"integration/result"
 	"integration/rsyscall"
+	"integration/rsyscall/socket"
+	"integration/rsyscall/structs"
 	"integration/trio"
 )
 
@@ -77,9 +79,13 @@ func New(
 	listeningSock *rsyscall.FileDescriptor,
 	database *Database,
 ) (*Orderd, error) {
-	sockname, err := listeningSock.Sockname()
+	sa, err := socket.Getsockname(listeningSock)
 	if err != nil {
 		return nil, fmt.Errorf("getting listening socket address: %w", err)
+	}
+	sockname, ok := sa.(*structs.SockaddrIn)
+	if !ok {
+		return nil, fmt.Errorf("listening socket address: got %T, wanted an IPv4 address", sa)
 	}
 	bin, err := daemonbuild.Build(rsyscall.Path(filepath.Dir(string(database.path))), "orderd")
 	if err != nil {
@@ -104,6 +110,6 @@ func New(
 	// monitor the child process in the background
 	nursery.StartSoon(childProcess.Check)
 	return &Orderd{
-		Addr: net.JoinHostPort(sockname.IP, strconv.Itoa(int(sockname.Port))),
+		Addr: net.JoinHostPort(net.IP(sockname.IP[:]).String(), strconv.Itoa(int(sockname.Port))),
 	}, nil
 }

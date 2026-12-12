@@ -2,16 +2,22 @@ package integration_test
 
 import (
 	"database/sql"
+	"errors"
 	"fmt"
 	"net"
 	"os"
 	"slices"
+	"syscall"
 	"testing"
+	"time"
 
 	"integration/exampled"
 	"integration/orderd"
 	"integration/positiond"
 	"integration/rsyscall"
+	"integration/rsyscall/epoll"
+	"integration/rsyscall/socket"
+	"integration/rsyscall/structs"
 	"integration/trio"
 )
 
@@ -28,6 +34,15 @@ func use[T any](v T, err error) func(t *testing.T) T {
 		assertNoError(t, err)
 		return v
 	}
+}
+
+// TestMain starts serving when this test binary is re-exec'd as a syscall
+// server — the services clone threads from LocalThread, so their servers
+// are re-execs of this binary — after all package inits have registered
+// their ops, and runs the tests otherwise.
+func TestMain(m *testing.M) {
+	rsyscall.ServeIfServer()
+	os.Exit(m.Run())
 }
 
 func useMkdtemp(t *testing.T, thread *rsyscall.Thread) rsyscall.Path {
@@ -61,10 +76,11 @@ func assertCall[
 }
 
 func useListenSock(t *testing.T, thread *rsyscall.Thread) *rsyscall.FileDescriptor {
-	// make a TCP socket, bind it to a random port on localhost, and listen
-	sock := use(thread.Socket(rsyscall.AF_INET, rsyscall.SOCK_STREAM))(t)
-	assertNoError(t, sock.Bind(rsyscall.SockaddrIn{Port: 0, IP: "127.0.0.1"}))
-	assertNoError(t, sock.Listen(1024))
+	// make a TCP socket, bind it to a random port on localhost, and listen,
+	// through the socket package rather than the core's legacy fd methods
+	sock := use(socket.Socket(thread, structs.AF_INET, structs.SOCK_STREAM, 0))(t)
+	assertNoError(t, socket.Bind(sock, &structs.SockaddrIn{Port: 0, IP: [4]byte{127, 0, 0, 1}}))
+	assertNoError(t, socket.Listen(sock, 1024))
 	return sock
 }
 
@@ -238,8 +254,106 @@ func TestExampled(t *testing.T) {
 	workdir := useMkdtemp(t, thread).Join("exampled")
 	_ = use(exampled.New(nursery, thread, workdir))(t)
 	assertNoError(t, nursery.Wait())
-	// exampled communicates only by creating files under its workdir; each
-	// iteration overwrites stuff, so a clean full run leaves the final write
+	// exampled communicates only by creating files under its workdir; its
+	// last write leaves "did stuff 9" as the file's content.
 	stuff := use(os.ReadFile(string(workdir.Join("stuff"))))(t)
 	assertEqual(t, string(stuff), "did stuff 9\n")
+}
+
+// TestEpollEcho runs an echo server on an rsyscall TCP listening socket
+// with an epoll accept loop: connections are accepted through the Epoller
+// and each connection is echoed through its AsyncFD until the client goes
+// away, exercising epoll's readiness model end to end.
+func TestEpollEcho(t *testing.T) {
+	t.Parallel()
+	thread := rsyscall.LocalThread
+	sock := useListenSock(t, thread)
+	// epoll-driven accept needs a nonblocking listener: readiness signals
+	// can arrive before the connection is queued, and a blocking accept
+	// would hang on the spurious wakeup
+	near := use(sock.Near())(t)
+	assertNoError(t, syscall.SetNonblock(near, true))
+
+	e := use(epoll.NewEpoller(thread))(t)
+	t.Cleanup(e.Stop)
+	listener := use(e.Add(sock, epoll.EventIn))(t)
+	sa := use(socket.Getsockname(sock))(t)
+	addr, ok := sa.(*structs.SockaddrIn)
+	if !ok {
+		t.Fatalf("listening socket address: got %T, wanted an IPv4 address", sa)
+	}
+
+	echoDone := make(chan error, 1)
+	go func() {
+		for {
+			conn, _, err := listener.Accept()
+			if errors.Is(err, syscall.EAGAIN) || errors.Is(err, syscall.EWOULDBLOCK) {
+				// spurious readiness on a nonblocking listener: keep polling
+				continue
+			}
+			if err != nil {
+				echoDone <- err
+				return
+			}
+			// register the connection for reading, writing, and the peer's
+			// half-close; the echo path waits on each of these in turn
+			afd, err := e.MakeNewAfd(conn, epoll.EventIn|epoll.EventOut|epoll.EventRdhup)
+			if err != nil {
+				conn.Close()
+				echoDone <- err
+				return
+			}
+			go echoConnection(afd, echoDone)
+		}
+	}()
+
+	// a plain local client: one request, its echo back, then half-close
+	cfd, err := syscall.Socket(syscall.AF_INET, syscall.SOCK_STREAM, 0)
+	assertNoError(t, err)
+	t.Cleanup(func() { syscall.Close(cfd) })
+	assertNoError(t, syscall.Connect(cfd, &syscall.SockaddrInet4{
+		Port: int(addr.Port),
+		Addr: [4]byte{127, 0, 0, 1},
+	}))
+	_, err = syscall.Write(cfd, []byte("echo me"))
+	assertNoError(t, err)
+	buf := make([]byte, 32)
+	n, err := syscall.Read(cfd, buf)
+	assertNoError(t, err)
+	assertEqual(t, string(buf[:n]), "echo me")
+	assertNoError(t, syscall.Shutdown(cfd, syscall.SHUT_WR))
+
+	select {
+	case err := <-echoDone:
+		assertNoError(t, err)
+	case <-time.After(10 * time.Second):
+		t.Fatal("echo server did not finish")
+	}
+}
+
+// echoConnection echoes one connection through its AsyncFD until the peer
+// half-closes or errors; readiness waits and reads share the single
+// consumer model of the AsyncFD: one waiter active at a time.
+func echoConnection(afd *epoll.AsyncFD, done chan<- error) {
+	defer afd.Close()
+	for {
+		got := <-afd.Wait(epoll.EventIn | epoll.EventRdhup | epoll.EventHup | epoll.EventErr)
+		if got&(epoll.EventRdhup|epoll.EventHup|epoll.EventErr) != 0 {
+			done <- nil
+			return
+		}
+		data, err := afd.Read(1024)
+		if err != nil {
+			done <- err
+			return
+		}
+		if len(data) == 0 {
+			done <- nil
+			return
+		}
+		if _, err := afd.Write(data); err != nil {
+			done <- err
+			return
+		}
+	}
 }

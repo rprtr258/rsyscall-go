@@ -6,6 +6,7 @@ import (
 	"integration/internal/daemonbuild"
 	"integration/result"
 	"integration/rsyscall"
+	"integration/rsyscall/unistd"
 	"integration/trio"
 )
 
@@ -35,6 +36,16 @@ func New(
 	}
 	if err := child.Chdir(workdir); err != nil {
 		return nil, fmt.Errorf("chdir %s: %w", workdir, err)
+	}
+	// the daemon reads its iteration count from config, written into the
+	// working directory through unistd.Spit: an atomic create, write, and
+	// close in the thread's context, before the exec happens
+	cfg, err := unistd.Spit(child, workdir.Join("config"), []byte("10"))
+	if err != nil {
+		return nil, fmt.Errorf("writing exampled config: %w", err)
+	}
+	if err := cfg.Close(); err != nil {
+		return nil, fmt.Errorf("closing exampled config: %w", err)
 	}
 	childProcess, err := child.Exec(rsyscall.Command{
 		Path: bin,
