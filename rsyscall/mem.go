@@ -80,7 +80,7 @@ func (t *Thread) memArena() (uintptr, error) {
 		t.arenaMu.Unlock()
 		return base, nil
 	}
-	body, _, err := t.call(opMemArena, nil, nil)
+	body, _, err := t.call(OpMemArena, nil, nil)
 	if err != nil {
 		return 0, err
 	}
@@ -111,7 +111,7 @@ func (t *Thread) memWrite(addr uintptr, data []byte) error {
 		}
 		payload := binary.LittleEndian.AppendUint64(nil, uint64(addr))
 		payload = append(payload, data[:n]...)
-		if _, _, err := t.call(opMemWrite, payload, nil); err != nil {
+		if _, _, err := t.call(OpMemWrite, payload, nil); err != nil {
 			return err
 		}
 		addr += uintptr(n)
@@ -142,7 +142,7 @@ func (t *Thread) memRead(addr uintptr, n int) ([]byte, error) {
 		}
 		payload := binary.LittleEndian.AppendUint64(nil, uint64(addr))
 		payload = binary.LittleEndian.AppendUint32(payload, uint32(chunk))
-		body, _, err := t.call(opMemRead, payload, nil)
+		body, _, err := t.call(OpMemRead, payload, nil)
 		if err != nil {
 			return nil, err
 		}

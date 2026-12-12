@@ -1,6 +1,6 @@
-// Package environ ports the rsyscall "environ" module: the environment of a thread as a
-// manipulable map, plus stdlib-style helpers (which(1) resolution,
-// mkdtemp/mkstemp) that run in a thread's context.
+// Package environ ports the rsyscall "environ" module:
+// the environment of a thread as a manipulable map, plus the which(1) helper
+// resolving a program name through the thread's PATH.
 //
 // Wire ops (op number registry, environ range 0x68–0x6F):
 //
@@ -11,15 +11,12 @@
 //	0x69 faccessat     private: accessibility check, payload [mode u32 LE]
 //	                   [path], served with faccessat(AT_FDCWD, path, mode);
 //	                   used by Which to test PATH candidates
-//	0x6A mkdir-0700    private: mkdir(path, 0700); mkdtemp primitive
-//	0x6B open-private  private: open(path, O_RDWR|O_CREAT|O_EXCL, 0600),
-//	                   reply [near fd u32 LE] + SCM copy; mkstemp primitive
-//	0x6C–0x6F          unused, reserved for this package
+//	0x6A–0x6F          unused, reserved for this package
 //
 // Ops are registered in init(), so servers re-exec'd from any binary
-// importing this package serve them without further setup. The private ops
-// (0x69–0x6B) are implementation details of Which/Mkdtemp/Mkstemp; the
-// public faccessat belongs to rsyscall/unistd's range.
+// importing this package serve them without further setup. The private
+// faccessat (0x69) is an implementation detail of Which; the public
+// faccessat belongs to rsyscall/unistd's range.
 //
 // Environment snapshots of server threads include the RSYSCALL_SERVER=1
 // marker the servers run under. Passing Mkenv() output as Command.Env is

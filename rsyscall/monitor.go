@@ -17,7 +17,7 @@ import (
 // Monitor ("Child processes / monitor"): ChildProcessMonitor
 // spawns child processes by cloning a thread and execing in the clone, and
 // is then the single reaper of those processes. Waiting runs over the
-// forking thread's monitor connection (opWaitpid) while its server is
+// forking thread's monitor connection (OpWaitpid) while its server is
 // alive, and falls back to local waiting once the forker is gone and the
 // orphaned process has reparented to this one (PR_SET_CHILD_SUBREAPER, set
 // at init on the parent only). All kernel-level waiting funnels through one
@@ -30,7 +30,7 @@ import (
 // spawn.go for the server side).
 
 // pollInterval is the waitid poll period for both the server-side poll
-// loop of opWaitpid and the client-side fallback loop.
+// loop of OpWaitpid and the client-side fallback loop.
 const pollInterval = 25 * time.Millisecond
 
 // waitP_PID is the waitid idtype for waiting on one process; the Go
@@ -89,7 +89,7 @@ func (e *UncleanExit) Error() string {
 	return fmt.Sprintf("child process %d exited uncleanly: returncode %d", e.Pid, e.Returncode)
 }
 
-// marshal serializes a ChildState for the opWaitpid reply: pid, kind,
+// marshal serializes a ChildState for the OpWaitpid reply: pid, kind,
 // exit code (negative signal number for signal deaths), and signal, all
 // little-endian u32.
 func (st ChildState) marshal() []byte {
@@ -100,7 +100,7 @@ func (st ChildState) marshal() []byte {
 	return out
 }
 
-// parseChildState decodes a marshal'd ChildState from an opWaitpid reply.
+// parseChildState decodes a marshal'd ChildState from an OpWaitpid reply.
 func parseChildState(body []byte) (ChildState, error) {
 	if len(body) != 16 {
 		return ChildState{}, errors.New("rsyscall: waitpid op returned malformed reply")
@@ -122,7 +122,7 @@ func checkError(st ChildState) error {
 }
 
 // The raw waitid interface: the Go syscall package has no Waitid, so the
-// server-side opWaitpid handler and the local fallback both go through
+// server-side OpWaitpid handler and the local fallback both go through
 // SYS_WAITID directly with a 128-byte siginfo buffer.
 
 type waitSiginfo [128]byte
@@ -349,7 +349,7 @@ func (cw *childReaper) waitKernel() (ChildState, error) {
 	for {
 		payload := binary.LittleEndian.AppendUint32(nil, uint32(cw.pid))
 		payload = binary.LittleEndian.AppendUint32(payload, uint32(events|int(WNOHANG)))
-		body, err := f.monitorCall(opWaitpid, payload)
+		body, err := f.monitorCall(OpWaitpid, payload)
 		if err == nil {
 			return parseChildState(body)
 		}

@@ -120,7 +120,7 @@ func installSocketFD(t *testing.T, thread *Thread) *FileDescriptor {
 	if err != nil {
 		t.Fatalf("local socket: %v", err)
 	}
-	body, _, err := thread.call(opFdInstall, nil, []int{fd})
+	body, _, err := thread.call(OpFdInstall, nil, []int{fd})
 	if err != nil {
 		t.Fatalf("fd-install: %v", err)
 	}
@@ -194,7 +194,7 @@ func TestMoveToRemoteFromRemote(t *testing.T) {
 		t.Fatal("moved handle does not point at the target thread")
 	}
 	// The old near fd is gone from a.
-	_, _, err = a.call(opFdClose, u32le(oldNear), nil)
+	_, _, err = a.call(OpFdClose, u32le(oldNear), nil)
 	if !errors.Is(err, syscall.EBADF) {
 		t.Fatalf("old near fd in a: got %v, want EBADF", err)
 	}
@@ -305,7 +305,7 @@ func TestExecReplacesRemoteThread(t *testing.T) {
 		t.Fatalf("child process check: %v", err)
 	}
 	// The thread is dead after a successful exec.
-	if _, _, err := thread.call(opPing, nil, nil); !errors.Is(err, errThreadDead) {
+	if _, _, err := thread.call(OpPing, nil, nil); !errors.Is(err, errThreadDead) {
 		t.Fatalf("call after exec: got %v, want thread-dead error", err)
 	}
 	if thread.gen == 0 {

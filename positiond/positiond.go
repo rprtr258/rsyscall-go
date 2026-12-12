@@ -34,6 +34,18 @@ func New(
 ) (*Positiond, error) {
 	// this child thread is a process under our control
 	childThread := result.New(thread.Clone()).Wrap("cloning thread")
+	child, err := childThread.Unpack()
+	if err != nil {
+		return nil, err
+	}
+	// a failure between the clone and the exec leaves the child thread's
+	// server process running; exit it before returning the error
+	serving := false
+	defer func() {
+		if !serving {
+			_ = child.Exit()
+		}
+	}()
 	// CWD is inherited over exec, so positiond will use workdir.
 	if err := childThread.Call0((*rsyscall.Thread).Mkdir, workdir); err != nil {
 		return nil, fmt.Errorf("creating %s: %w", workdir, err)
@@ -55,6 +67,7 @@ func New(
 	if err != nil {
 		return nil, err
 	}
+	serving = true
 	// monitor the child process in the background
 	nursery.StartSoon(childProcess.Check)
 	socketPath := workdir.Join("positiond.sock")

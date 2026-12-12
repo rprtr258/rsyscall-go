@@ -346,7 +346,7 @@ func handleAccept(s *rsyscall.ServerConn, payload []byte, fdArgs []int) ([]byte,
 	if err != nil {
 		return fail(err)
 	}
-	anear, err := dupToNear(nfd, 10)
+	anear, err := moveToNear(nfd, 10)
 	if err != nil {
 		syscall.Close(nfd)
 		return fail(err)
@@ -365,7 +365,7 @@ func handleAccept4(s *rsyscall.ServerConn, payload []byte, fdArgs []int) ([]byte
 	if err != nil {
 		return fail(err)
 	}
-	anear, err := dupToNear(nfd, 10)
+	anear, err := moveToNear(nfd, 10)
 	if err != nil {
 		syscall.Close(nfd)
 		return fail(err)

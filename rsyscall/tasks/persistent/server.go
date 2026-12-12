@@ -30,13 +30,13 @@ const (
 // against the shared server state rather than core's per-connection
 // ServerConn.
 const (
-	opPing      byte = 0x00
-	opMemArena  byte = 0x04
-	opMemRead   byte = 0x05
-	opMemWrite  byte = 0x06
-	opFdDup     byte = 0x07
-	opFdClose   byte = 0x08
-	opFdInstall byte = 0x0B
+	opPing      = rsyscall.OpPing
+	opMemArena  = rsyscall.OpMemArena
+	opMemRead   = rsyscall.OpMemRead
+	opMemWrite  = rsyscall.OpMemWrite
+	opFdDup     = rsyscall.OpFdDup
+	opFdClose   = rsyscall.OpFdClose
+	opFdInstall = rsyscall.OpFdInstall
 )
 
 // Argv flags understood by ServeIfServer.

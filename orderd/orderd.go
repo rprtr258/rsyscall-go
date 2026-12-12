@@ -93,6 +93,18 @@ func New(
 	}
 	// this child thread is a process under our control
 	childThread := result.New(thread.Clone()).Wrap("cloning thread")
+	child, err := childThread.Unpack()
+	if err != nil {
+		return nil, err
+	}
+	// a failure between the clone and the exec leaves the child thread's
+	// server process running; exit it before returning the error
+	serving := false
+	defer func() {
+		if !serving {
+			_ = child.Exit()
+		}
+	}()
 	// the listening socket is passed down to the orderd subprocess through
 	// file descriptor inheritance
 	childProcess, err := childThread.Call1E((*rsyscall.Thread).Exec, rsyscall.Command{
@@ -107,6 +119,7 @@ func New(
 	if err != nil {
 		return nil, err
 	}
+	serving = true
 	// monitor the child process in the background
 	nursery.StartSoon(childProcess.Check)
 	return &Orderd{

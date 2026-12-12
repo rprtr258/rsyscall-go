@@ -99,10 +99,10 @@ func (i *Instance) Close() error {
 	return syscall.Close(fd)
 }
 
-// dupNear dups fd to the lowest free number >= 10 with close-on-exec set,
+// nearFD dups fd to the lowest free number >= 10 with close-on-exec set,
 // the near-fd convention for descriptors created by ops: the kernel scans,
 // so 0-3 and runtime fds are avoided.
-func dupNear(fd int) (int, int32) {
+func nearFD(fd int) (int, int32) {
 	nfd, errno := rsyscall.DupFD(fd, 10)
 	if errno != 0 {
 		return -1, int32(errno)
@@ -123,7 +123,7 @@ func handleInotifyInit1(_ *rsyscall.ServerConn, payload []byte, fdArgs []int) ([
 	if err != nil {
 		return nil, nil, rsyscall.Errnum(err)
 	}
-	near, errno := dupNear(fd)
+	near, errno := nearFD(fd)
 	syscall.Close(fd)
 	if errno != 0 {
 		return nil, nil, errno
