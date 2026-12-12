@@ -223,7 +223,7 @@ func TestMoveToRemoteFromLocal(t *testing.T) {
 		t.Fatal("moved handle does not point at the target thread")
 	}
 	// The local fd was moved away and closed here.
-	if _, errno := dupFD(fd, 3); !errors.Is(errno, syscall.EBADF) {
+	if _, errno := DupFD(fd, 3); !errors.Is(errno, syscall.EBADF) {
 		t.Fatalf("moved-away local fd: got %v, want EBADF", errno)
 	}
 	if err := moved.Close(); err != nil {
@@ -241,7 +241,7 @@ func TestMoveToLocalFromRemote(t *testing.T) {
 	if moved.task != nil {
 		t.Fatal("moved handle should be local")
 	}
-	if _, errno := dupFD(moved.near, 3); errno != 0 {
+	if _, errno := DupFD(moved.near, 3); errno != 0 {
 		t.Fatalf("moved fd not usable locally: %v", errno)
 	}
 	if err := moved.Close(); err != nil {

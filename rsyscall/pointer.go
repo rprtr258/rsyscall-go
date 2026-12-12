@@ -54,13 +54,13 @@ func (t *Thread) Malloc(n int) (*Pointer, error) {
 	if n < 0 {
 		return nil, syscall.EINVAL
 	}
-	if n > arenaChunkSize {
-		return nil, fmt.Errorf("rsyscall: allocation of %d bytes exceeds the %d-byte arena chunk size", n, arenaChunkSize)
+	if n > ArenaChunkSize {
+		return nil, fmt.Errorf("rsyscall: allocation of %d bytes exceeds the %d-byte arena chunk size", n, ArenaChunkSize)
 	}
 	t.allocMu.Lock()
 	defer t.allocMu.Unlock()
 	need := alignUp(n)
-	if t.alloc.base == 0 || t.alloc.used+need > arenaChunkSize {
+	if t.alloc.base == 0 || t.alloc.used+need > ArenaChunkSize {
 		base, err := t.memArena()
 		if err != nil {
 			return nil, err

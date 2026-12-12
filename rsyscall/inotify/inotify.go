@@ -103,11 +103,11 @@ func (i *Instance) Close() error {
 // the near-fd convention for descriptors created by ops: the kernel scans,
 // so 0-3 and runtime fds are avoided.
 func dupNear(fd int) (int, int32) {
-	nfd, _, errno := syscall.Syscall(syscall.SYS_FCNTL, uintptr(fd), syscall.F_DUPFD_CLOEXEC, 10)
+	nfd, errno := rsyscall.DupFD(fd, 10)
 	if errno != 0 {
 		return -1, int32(errno)
 	}
-	return int(nfd), 0
+	return nfd, 0
 }
 
 // Server-side ops. They only use the payload, so the ServerConn parameter

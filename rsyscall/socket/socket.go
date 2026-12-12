@@ -119,7 +119,7 @@ var errShortReply = fmt.Errorf("socket: op returned a malformed reply")
 
 // dupToNear dups fd to a fresh near number >= min and closes the original.
 func dupToNear(fd, min int) (int, error) {
-	near, errno := dupFD(fd, min)
+	near, errno := rsyscall.DupFD(fd, min)
 	if errno != 0 {
 		return -1, errno
 	}
@@ -128,16 +128,6 @@ func dupToNear(fd, min int) (int, error) {
 		return -1, err
 	}
 	return near, nil
-}
-
-// setCloexec sets close-on-exec on fd so stray copies do not leak into
-// programs this process starts.
-func setCloexec(fd int) error {
-	_, _, errno := syscall.Syscall(syscall.SYS_FCNTL, uintptr(fd), syscall.F_SETFD, uintptr(syscall.FD_CLOEXEC))
-	if errno != 0 {
-		return errno
-	}
-	return nil
 }
 
 // Socket creates a socket with the given domain, type, and protocol in t's
@@ -181,7 +171,7 @@ func Socketpair(t *rsyscall.Thread, domain structs.AddressFamily, typ structs.So
 			return nil, err
 		}
 		for _, fd := range pair {
-			if err := setCloexec(fd); err != nil {
+			if err := rsyscall.SetCloexec(fd); err != nil {
 				syscall.Close(pair[0])
 				syscall.Close(pair[1])
 				return nil, err

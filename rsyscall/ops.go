@@ -75,14 +75,18 @@ const (
 	opFdInstall     byte = 0x0B // core-owned, unlisted in the registry table
 )
 
-// Ops re-expressed here whose numbers live in a domain package's range;
-// core owns them as placeholders until that package lands.
+// mkdir/chdir/mkdtemp are re-expressed here and permanently core-owned at
+// 0x0C-0x0E (core range); see the package comment.
 const (
-	opMkdir       byte = 0x0C // core-owned, unlisted in the registry table
-	opChdir       byte = 0x0D // core-owned, unlisted in the registry table
-	opMkdtemp     byte = 0x0E // core-owned, unlisted in the registry table
-	opSocket      byte = 0x28 // socket range
-	opBind        byte = 0x2A // socket range
-	opListen      byte = 0x2B // socket range
-	opGetSockname byte = 0x2E // socket range
+	opMkdir   byte = 0x0C
+	opChdir   byte = 0x0D
+	opMkdtemp byte = 0x0E
+)
+
+// Socket memory transport (ram package, range 0x98-0x9F): the server moves
+// bytes between a near fd and its arena, so a parent-side socketpair end
+// becomes a memory transport into the thread's address space.
+const (
+	opMemsockRead byte = 0x98 // read from fd into arena memory
+	opMemsockSend byte = 0x99 // write arena memory to fd
 )

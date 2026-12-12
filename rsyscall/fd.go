@@ -4,6 +4,9 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
+	"os"
+	"runtime"
 	"syscall"
 )
 
@@ -26,10 +29,14 @@ type FileDescriptor struct {
 	closed bool
 }
 
-// InheritFD returns a handle on a descriptor that already exists in the
 // InheritFD wraps a near fd of the task into a handle: the fd number must
 // be valid in the task's context, such as one the task started with. The
 // descriptor is not validated; using the handle surfaces any error.
+//
+// Inherited handles are the task's own descriptors (stdin, its command
+// channel): they live as long as the task does, so dropping the handle
+// neither closes nor frees anything — unlike handles made by NewFD, which
+// the garbage collector closes as unwanted.
 func (t *Thread) InheritFD(near int) *FileDescriptor {
 	if t.IsLocal() {
 		return &FileDescriptor{near: near, local: near}
@@ -93,12 +100,33 @@ func (fd *FileDescriptor) Location() (task *Thread, near int, err error) {
 // is the number valid in task's context, local the parent-side SCM copy (-1
 // if none). Domain packages use it to turn an op's returned near number and
 // SCM copy into a handle; see rsyscall/socket for the pattern.
+//
+// The handle is unwanted: if the program drops it without Close, the
+// garbage collector closes the descriptor and warns — full handle GC,
+// like the original's UnwantedFD __del__. Inherited handles (InheritFD)
+// carry no finalizer: the task owns them.
 func NewFD(task *Thread, near, local int) *FileDescriptor {
 	if task == nil && local < 0 {
 		local = near
 	}
-	return &FileDescriptor{task: task, near: near, local: local}
+	fd := &FileDescriptor{task: task, near: near, local: local}
+	runtime.SetFinalizer(fd, func(fd *FileDescriptor) {
+		if fd.closed {
+			return
+		}
+		taskName := "this process"
+		if fd.task != nil {
+			taskName = fmt.Sprintf("thread %p", fd.task)
+		}
+		fmt.Fprintf(leakLog, "rsyscall: leaked FileDescriptor %d in %s reclaimed by GC; closing\n", fd.near, taskName)
+		_ = fd.Close()
+	})
+	return fd
 }
+
+// leakLog receives the full-handle-GC leak warnings. Stderr by default;
+// tests redirect it to keep output clean.
+var leakLog io.Writer = os.Stderr
 
 // scmFD returns a parent-side fd number for the descriptor, fetching an SCM
 // copy from the owning task first if the handle has none.
@@ -117,7 +145,7 @@ func (fd *FileDescriptor) Dup() (*FileDescriptor, error) {
 		return nil, err
 	}
 	if fd.isLocal() {
-		nfd, errno := dupFD(fd.near, 3)
+		nfd, errno := DupFD(fd.near, 3)
 		if errno != 0 {
 			return nil, errno
 		}

@@ -87,6 +87,9 @@ type Thread struct {
 	// chunks (see Malloc); allocMu guards it.
 	alloc   arenaAlloc
 	allocMu sync.Mutex
+	// memXport replaces the default mem-read/mem-write ops when set —
+	// the ssh data-channel memory transport; guarded by allocMu.
+	memXport MemoryTransport
 }
 
 // LocalThread is the thread for this process.
@@ -121,12 +124,12 @@ func (t *Thread) Clone() (*Thread, error) {
 	// without CLOEXEC on these ends, the raw fds leak into programs this
 	// process or the servers exec; the new server's copy of the child end
 	// is installed by the exec path, which clears the flag on the dup
-	if err := setCloexec(socks[0]); err != nil {
+	if err := SetCloexec(socks[0]); err != nil {
 		parent.Close()
 		child.Close()
 		return nil, fmt.Errorf("setting up command socket: %w", err)
 	}
-	if err := setCloexec(socks[1]); err != nil {
+	if err := SetCloexec(socks[1]); err != nil {
 		parent.Close()
 		child.Close()
 		return nil, fmt.Errorf("setting up command socket: %w", err)
@@ -249,7 +252,7 @@ func (c *threadConn) roundtripConn(file *os.File, connFd int, op byte, payload [
 	if len(fdArgs) > SCMMaxFd {
 		return nil, nil, fmt.Errorf("rsyscall: %d fds exceed the %d-fd SCM limit", len(fdArgs), SCMMaxFd)
 	}
-	req := buildRequest(op, len(fdArgs), payload)
+	req := BuildRequest(op, len(fdArgs), payload)
 	var err error
 	if len(fdArgs) == 0 {
 		_, err = file.Write(req)
@@ -262,7 +265,7 @@ func (c *threadConn) roundtripConn(file *os.File, connFd int, op byte, payload [
 	// The returned fds ride the first bytes of the reply, so the first
 	// recvmsg captures them regardless of how the reply splits.
 	var head [4]byte
-	oob := make([]byte, cmsgSpaceMax)
+	oob := make([]byte, CmsgSpaceMax)
 	n, oobn, _, _, err := syscall.Recvmsg(connFd, head[:], oob, 0)
 	if err != nil {
 		return nil, nil, err
@@ -277,7 +280,7 @@ func (c *threadConn) roundtripConn(file *os.File, connFd int, op byte, payload [
 		return nil, nil, err
 	}
 	for _, rcvFd := range retFds {
-		if err := setCloexec(rcvFd); err != nil {
+		if err := SetCloexec(rcvFd); err != nil {
 			CloseFds(retFds)
 			return nil, nil, err
 		}
@@ -369,7 +372,7 @@ func (t *Thread) Exec(cmd Command) (*ChildProcess, error) {
 			if err != nil {
 				return nil, err
 			}
-			if err := setFD(n, 0); err != nil {
+			if err := SetFD(n, 0); err != nil {
 				return nil, err
 			}
 		}
@@ -442,7 +445,7 @@ func (c *threadConn) sendRequest(op byte, payload []byte, fdArgs []int) error {
 	if len(fdArgs) > SCMMaxFd {
 		return fmt.Errorf("rsyscall: %d fds exceed the %d-fd SCM limit", len(fdArgs), SCMMaxFd)
 	}
-	req := buildRequest(op, len(fdArgs), payload)
+	req := BuildRequest(op, len(fdArgs), payload)
 	if len(fdArgs) == 0 {
 		_, err := c.file.Write(req)
 		return err
@@ -496,12 +499,12 @@ func (t *Thread) attachMonitor() (*os.File, error) {
 	if err != nil {
 		return nil, fmt.Errorf("creating monitor socketpair: %w", err)
 	}
-	if err := setCloexec(socks[0]); err != nil {
+	if err := SetCloexec(socks[0]); err != nil {
 		syscall.Close(socks[0])
 		syscall.Close(socks[1])
 		return nil, fmt.Errorf("setting up monitor socket: %w", err)
 	}
-	if err := setCloexec(socks[1]); err != nil {
+	if err := SetCloexec(socks[1]); err != nil {
 		syscall.Close(socks[0])
 		syscall.Close(socks[1])
 		return nil, fmt.Errorf("setting up monitor socket: %w", err)
@@ -546,6 +549,12 @@ func (t *Thread) monitorCall(op byte, payload []byte) ([]byte, error) {
 
 // Run clones a child thread, execs cmd in it, and waits for the exec'd
 // program to exit, returning *UncleanExit on unclean exit.
+// Gen returns the thread's generation counter: it increments whenever the
+// thread's program is replaced by Exec, which invalidates every pointer
+// into the thread's old address space. Memory handles capture it at
+// creation and validate on use (see ram.Pointer).
+func (t *Thread) Gen() uint64 { return t.gen }
+
 func (t *Thread) Run(cmd Command) error {
 	child, err := t.Clone()
 	if err != nil {

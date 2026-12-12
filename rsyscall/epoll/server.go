@@ -19,7 +19,7 @@ func handleEpollCreate1(s *rsyscall.ServerConn, payload []byte, fdArgs []int) ([
 	if err != nil {
 		return nil, nil, rsyscall.Errnum(err)
 	}
-	near, err := dupToNear(fd, 10)
+	near, err := rsyscallDupNear(fd, 10)
 	if err != nil {
 		syscall.Close(fd)
 		return nil, nil, rsyscall.Errnum(err)
@@ -59,6 +59,9 @@ func handleEpollWait(s *rsyscall.ServerConn, payload []byte, fdArgs []int) ([]by
 	epfd := int(binary.LittleEndian.Uint32(payload[0:4]))
 	maxEvents := int(binary.LittleEndian.Uint32(payload[4:8]))
 	timeout := int(binary.LittleEndian.Uint32(payload[8:12]))
+	if timeout == int(waitForever) {
+		timeout = -1
+	}
 	if maxEvents == 0 || maxEvents > 64 {
 		return nil, nil, int32(syscall.EINVAL)
 	}
@@ -115,15 +118,51 @@ func handleWrite(s *rsyscall.ServerConn, payload []byte, fdArgs []int) ([]byte, 
 	return u32(written), nil, 0
 }
 
+// handleEpollActivity serves op 0x3d: register this connection's fd — the
+// activity fd, what the server reads ops from — on the given epfd,
+// edge-triggered and under the reserved activity id, so a root epoller
+// blocking in epoll-wait wakes whenever new ops arrive. Reply: the near
+// fd number.
+func handleEpollActivity(s *rsyscall.ServerConn, payload []byte, fdArgs []int) ([]byte, []int, int32) {
+	if len(fdArgs) != 0 || len(payload) != 4 {
+		rsyscall.CloseFds(fdArgs)
+		return nil, nil, int32(syscall.EINVAL)
+	}
+	epfd := int(binary.LittleEndian.Uint32(payload[0:4]))
+	// EPOLLET is bit 31, which Go's syscall package defines as a negative
+	// constant; the package's own EventET is the same bit as uint32.
+	ev := syscall.EpollEvent{
+		Events: uint32(syscall.EPOLLIN) | uint32(syscall.EPOLLPRI) | uint32(syscall.EPOLLERR) |
+			uint32(syscall.EPOLLHUP) | uint32(syscall.EPOLLRDHUP) | EventET,
+		Fd: int32(idActivity),
+	}
+	if err := syscall.EpollCtl(epfd, syscall.EPOLL_CTL_ADD, s.ConnFD(), &ev); err != nil {
+		return nil, nil, rsyscall.Errnum(err)
+	}
+	return u32(s.ConnFD()), nil, 0
+}
+
+// handleEpollClose serves op 0x3e: close an epfd in the server. Closing
+// breaks a root pump blocked in epoll-wait on the closed epfd: the wait
+// fails with EBADF and the pump ends delivery.
+func handleEpollClose(s *rsyscall.ServerConn, payload []byte, fdArgs []int) ([]byte, []int, int32) {
+	if len(fdArgs) != 0 || len(payload) != 4 {
+		rsyscall.CloseFds(fdArgs)
+		return nil, nil, int32(syscall.EINVAL)
+	}
+	epfd := int(binary.LittleEndian.Uint32(payload[0:4]))
+	syscall.Close(epfd)
+	return nil, nil, 0
+}
+
 // dupToNear dups fd to a fresh number >= min with CLOEXEC, like every
 // server-side fd holder does so execs cannot leak it.
-func dupToNear(fd, min int) (int, error) {
-	nfd, _, errno := syscall.Syscall(syscall.SYS_FCNTL, uintptr(fd),
-		uintptr(syscall.F_DUPFD_CLOEXEC), uintptr(min))
+func rsyscallDupNear(fd, min int) (int, error) {
+	nfd, errno := rsyscall.DupFD(fd, min)
 	if errno != 0 {
 		return 0, errno
 	}
-	return int(nfd), nil
+	return nfd, nil
 }
 
 // readFD reads into buf on the server side.

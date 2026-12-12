@@ -39,10 +39,6 @@ const Banner = "RSYSCALL SERVE-STDIO 1"
 // when the framing changes incompatibly.
 const protocolVersion = 1
 
-// scmMaxFd sizes the oob control buffer for receiving rights, matching the
-// core protocol's limit.
-const scmMaxFd = 253
-
 // Op numbers ("Op number registry", range 0x80-0x87):
 //
 //	0x80 ssh-hello — bootstrap handshake: [version u32] in, same out.
@@ -114,7 +110,7 @@ func runStdioServer() int {
 	}()
 	// serve loop → stdout, draining and closing any descriptor copies.
 	go func() {
-		oob := make([]byte, syscall.CmsgSpace(4*scmMaxFd))
+		oob := make([]byte, syscall.CmsgSpace(4*rsyscall.SCMMaxFd))
 		buf := make([]byte, 32*1024)
 		for {
 			n, oobn, _, _, err := syscall.Recvmsg(pumpEnd, buf, oob, 0)
@@ -195,7 +191,7 @@ func DialStdio(stdin io.Writer, stdout io.Reader) (*rsyscall.Thread, error) {
 	// adapter cannot cross a pipe; they are drained and closed, and the
 	// remote fails such ops cleanly on the missing descriptor arguments.
 	go func() {
-		oob := make([]byte, syscall.CmsgSpace(4*scmMaxFd))
+		oob := make([]byte, syscall.CmsgSpace(4*rsyscall.SCMMaxFd))
 		buf := make([]byte, 32*1024)
 		for {
 			n, oobn, _, _, err := syscall.Recvmsg(socks[1], buf, oob, 0)
@@ -304,8 +300,3 @@ func closeRights(oob []byte) {
 		syscall.Close(fd)
 	}
 }
-
-// errNoSCM documents the transport limit in code for future readers; the
-// failure surfaces as the server's EINVAL on the missing descriptor
-// arguments instead.
-var errNoSCM = errors.New("ssh: the stdio transport cannot carry descriptors")

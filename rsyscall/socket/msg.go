@@ -8,20 +8,6 @@ import (
 	"integration/rsyscall/structs"
 )
 
-// scmMaxFd is SCM_MAX_FD: the most fds one SCM_RIGHTS message carries.
-const scmMaxFd = 253
-
-// dupFD dups fd to the lowest free number >= min, with close-on-exec set.
-// The kernel does the scanning, so the result avoids 0-3 and runtime fds
-// when min is 10.
-func dupFD(fd, min int) (int, syscall.Errno) {
-	newfd, _, errno := syscall.Syscall(syscall.SYS_FCNTL, uintptr(fd), syscall.F_DUPFD_CLOEXEC, uintptr(min))
-	if errno != 0 {
-		return -1, errno
-	}
-	return int(newfd), 0
-}
-
 // Sendto sends data over the socket to sa; sa may be nil on a connected
 // socket. It returns the number of bytes sent.
 func Sendto(fd *rsyscall.FileDescriptor, data []byte, flags int, sa structs.Sockaddr) (int, error) {
@@ -148,7 +134,7 @@ func Recvmsg(fd *rsyscall.FileDescriptor, buf []byte, flags int) (int, []*rsysca
 		return 0, nil, syscall.EINVAL
 	}
 	if fd.IsLocal() {
-		oob := make([]byte, syscall.CmsgSpace(4*scmMaxFd))
+		oob := make([]byte, syscall.CmsgSpace(4*rsyscall.SCMMaxFd))
 		n, oobn, _, _, err := syscall.Recvmsg(near, buf, oob, flags)
 		if err != nil {
 			return 0, nil, err
@@ -159,8 +145,8 @@ func Recvmsg(fd *rsyscall.FileDescriptor, buf []byte, flags int) (int, []*rsysca
 		}
 		handles := make([]*rsyscall.FileDescriptor, len(fds))
 		for i, f := range fds {
-			if err := setCloexec(f); err != nil {
-				closeAll(fds)
+			if err := rsyscall.SetCloexec(f); err != nil {
+				rsyscall.CloseFds(fds)
 				return n, nil, err
 			}
 			handles[i] = rsyscall.LocalThread.InheritFD(f)
@@ -206,7 +192,7 @@ func rightNums(rights []*rsyscall.FileDescriptor) ([]int, error) {
 // rightsControl builds the SCM_RIGHTS control message transmitting the
 // descriptors' parent-side copies.
 func rightsControl(rights []*rsyscall.FileDescriptor) ([]byte, error) {
-	if len(rights) > scmMaxFd {
+	if len(rights) > rsyscall.SCMMaxFd {
 		return nil, syscall.EINVAL
 	}
 	nums := make([]int, len(rights))
@@ -218,13 +204,6 @@ func rightsControl(rights []*rsyscall.FileDescriptor) ([]byte, error) {
 		nums[i] = n
 	}
 	return syscall.UnixRights(nums...), nil
-}
-
-// closeAll closes every fd in the slice.
-func closeAll(fds []int) {
-	for _, fd := range fds {
-		syscall.Close(fd)
-	}
 }
 
 // handleSendto sends the request's data from a near fd, optionally to the
@@ -301,7 +280,7 @@ func handleSendmsg(s *rsyscall.ServerConn, payload []byte, fdArgs []int) ([]byte
 	n, err := syscall.SendmsgN(near, data, oob, nil, flags)
 	// The transmitted fds were request-scoped near dups; the receiver now
 	// holds kernel copies, so the nears die with the request.
-	closeAll(fdArgs)
+	rsyscall.CloseFds(fdArgs)
 	if err != nil {
 		return fail(err)
 	}
@@ -322,22 +301,22 @@ func handleRecvmsg(s *rsyscall.ServerConn, payload []byte, fdArgs []int) ([]byte
 		return nil, nil, int32(syscall.EINVAL)
 	}
 	buf := make([]byte, length)
-	oob := make([]byte, syscall.CmsgSpace(4*scmMaxFd))
+	oob := make([]byte, syscall.CmsgSpace(4*rsyscall.SCMMaxFd))
 	n, oobn, _, _, err := syscall.Recvmsg(near, buf, oob, flags)
 	if err != nil {
 		return fail(err)
 	}
 	rcvFds, err := rsyscall.ParseRights(oob[:oobn])
 	if err != nil {
-		closeAll(rcvFds)
+		rsyscall.CloseFds(rcvFds)
 		return nil, nil, int32(syscall.EINVAL)
 	}
 	nears := make([]int, len(rcvFds))
 	for i, fd := range rcvFds {
-		newfd, errno := dupFD(fd, 10)
+		newfd, errno := rsyscall.DupFD(fd, 10)
 		if errno != 0 {
-			closeAll(rcvFds)
-			closeAll(nears[:i])
+			rsyscall.CloseFds(rcvFds)
+			rsyscall.CloseFds(nears[:i])
 			return nil, nil, int32(errno)
 		}
 		syscall.Close(fd)

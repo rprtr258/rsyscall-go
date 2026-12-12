@@ -249,7 +249,7 @@ func servePersistentConn(st *serverState, fd int) {
 // originals are closed; the handler owns the near fds afterward.
 func readRequest(fd int, file *os.File) (op byte, payload []byte, fdArgs []int, err error) {
 	var head [4]byte
-	oob := make([]byte, cmsgSpaceMax)
+	oob := make([]byte, rsyscall.CmsgSpaceMax)
 	n, oobn, _, _, rerr := syscall.Recvmsg(fd, head[:], oob, 0)
 	if rerr != nil {
 		return 0, nil, nil, rerr
@@ -278,7 +278,7 @@ func readRequest(fd int, file *os.File) (op byte, payload []byte, fdArgs []int, 
 	}
 	nears := make([]int, len(rcvFds))
 	for i, rcvFd := range rcvFds {
-		near, errno := dupFD(rcvFd, 10)
+		near, errno := rsyscall.DupFD(rcvFd, 10)
 		if errno != 0 {
 			rsyscall.CloseFds(rcvFds)
 			rsyscall.CloseFds(nears[:i])
@@ -332,7 +332,7 @@ func handlePing(st *serverState, payload []byte, fdArgs []int) ([]byte, []int, i
 // its base address. Unlike core's per-connection arena, these chunks
 // survive reconnects — that is the point of a persistent server.
 func handleMemArena(st *serverState, payload []byte, fdArgs []int) ([]byte, []int, int32) {
-	data, err := syscall.Mmap(-1, 0, arenaChunkSize, syscall.PROT_READ|syscall.PROT_WRITE, syscall.MAP_PRIVATE|syscall.MAP_ANONYMOUS)
+	data, err := syscall.Mmap(-1, 0, rsyscall.ArenaChunkSize, syscall.PROT_READ|syscall.PROT_WRITE, syscall.MAP_PRIVATE|syscall.MAP_ANONYMOUS)
 	if err != nil {
 		return nil, nil, rsyscall.Errnum(err)
 	}
@@ -342,7 +342,7 @@ func handleMemArena(st *serverState, payload []byte, fdArgs []int) ([]byte, []in
 }
 
 // handleMemRead returns the memory at [addr, addr+len) from the shared
-// arena. The client chunks reads at maxBody, so larger requests are
+// arena. The client chunks reads at rsyscall.MaxBody, so larger requests are
 // invalid.
 func handleMemRead(st *serverState, payload []byte, fdArgs []int) ([]byte, []int, int32) {
 	if len(payload) != 12 {
@@ -382,7 +382,7 @@ func handleFdDup(st *serverState, payload []byte, fdArgs []int) ([]byte, []int, 
 		return nil, nil, int32(syscall.EINVAL)
 	}
 	near := int(binary.LittleEndian.Uint32(payload[0:4]))
-	dup, errno := dupFD(near, 10)
+	dup, errno := rsyscall.DupFD(near, 10)
 	if errno != 0 {
 		return nil, nil, int32(errno)
 	}
